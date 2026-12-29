@@ -1,0 +1,177 @@
+import Foundation
+
+public struct CommandResult: Sendable {
+    public let exitCode: Int32
+    public let stdout: String
+    public let stderr: String
+
+    public var succeeded: Bool { exitCode == 0 }
+}
+
+public enum ShellRunner {
+    @discardableResult
+    public static func run(
+        executable: String,
+        arguments: [String] = [],
+        environment: [String: String]? = nil,
+        timeoutSeconds: TimeInterval = 30
+    ) async -> CommandResult {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = runSync(
+                    executable: executable,
+                    arguments: arguments,
+                    environment: environment,
+                    timeoutSeconds: timeoutSeconds
+                )
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    public static func runSync(
+        executable: String,
+        arguments: [String] = [],
+        environment: [String: String]? = nil,
+        timeoutSeconds: TimeInterval = 30
+    ) -> CommandResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        if let environment {
+            var merged = ProcessInfo.processInfo.environment
+            for (k, v) in environment {
+                merged[k] = v
+            }
+            process.environment = merged
+        }
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        let outGroup = DispatchGroup()
+        var outData = Data()
+        var errData = Data()
+
+        do {
+            try process.run()
+        } catch {
+            return CommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
+        }
+
+        outGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outGroup.leave()
+        }
+        outGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            outGroup.leave()
+        }
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process.isRunning {
+            process.terminate()
+            Thread.sleep(forTimeInterval: 0.2)
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        process.waitUntilExit()
+        outGroup.wait()
+
+        let stdout = String(data: outData, encoding: .utf8) ?? ""
+        let stderr = String(data: errData, encoding: .utf8) ?? ""
+        return CommandResult(exitCode: process.terminationStatus, stdout: stdout, stderr: stderr)
+    }
+
+    /// Launch a long-lived child process detached from the manager so closing the manager does not kill it.
+    public static func launchDetached(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        logFilePath: String
+    ) throws {
+        let logURL = URL(fileURLWithPath: logFilePath)
+        try FileManager.default.createDirectory(
+            at: logURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+
+        // Use /bin/zsh with `nohup ... </dev/null >>log 2>&1 &!` for reliable session detachment on macOS.
+        let quotedExec = shellQuote(executable)
+        let quotedArgs = arguments.map(shellQuote).joined(separator: " ")
+        let quotedLog = shellQuote(logFilePath)
+        let header = "=== Launch \(ISO8601DateFormatter().string(from: Date())) ===\n\(executable) \(arguments.joined(separator: " "))\n"
+        if let data = header.data(using: .utf8) {
+            try data.write(to: logURL, options: .atomic)
+        }
+
+        let cmd = "nohup \(quotedExec) \(quotedArgs) </dev/null >>\(quotedLog) 2>&1 &!"
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-c", cmd]
+        var merged = ProcessInfo.processInfo.environment
+        for (k, v) in environment {
+            merged[k] = v
+        }
+        process.environment = merged
+        try process.run()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            throw NSError(domain: "ShellRunner", code: Int(process.terminationStatus), userInfo: [
+                NSLocalizedDescriptionKey: "启动命令失败（退出码 \(process.terminationStatus)）"
+            ])
+        }
+    }
+
+    public static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    public static func splitExtraArguments(_ raw: String) -> [String] {
+        var args: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+
+        for ch in raw {
+            if escaped {
+                current.append(ch)
+                escaped = false
+                continue
+            }
+            if ch == "\\" && !inSingle {
+                escaped = true
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                continue
+            }
+            if ch.isWhitespace && !inSingle && !inDouble {
+                if !current.isEmpty {
+                    args.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            args.append(current)
+        }
+        return args
+    }
+}
