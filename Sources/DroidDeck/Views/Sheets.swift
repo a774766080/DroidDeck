@@ -279,12 +279,24 @@ public struct CreateOrCloneSheet: View {
 
     private func prefillSuggestedNames() {
         port = vm.nextSuggestedPort
+        let existingIds = Set(vm.instances.map(\.config.avdId))
+        let existingNames = Set(vm.instances.map(\.config.displayName))
         if mode == .clone, let src = selectedSource {
-            displayName = "\(src.config.displayName) \(port)"
-            avdId = AVDStore.sanitizeAvdId("\(src.config.avdId)_\(port)")
+            let suggestion = AVDStore.suggestClonedInstanceNames(
+                sourceDisplayName: src.config.displayName,
+                sourceAvdId: src.config.avdId,
+                existingIds: existingIds,
+                existingDisplayNames: existingNames
+            )
+            displayName = suggestion.displayName
+            avdId = suggestion.avdId
         } else {
-            displayName = "Android 模拟器 \(port)"
-            avdId = "Android_\(port)"
+            let suggestion = AVDStore.suggestNewInstanceNames(
+                existingIds: existingIds,
+                existingDisplayNames: existingNames
+            )
+            displayName = suggestion.displayName
+            avdId = suggestion.avdId
         }
     }
 

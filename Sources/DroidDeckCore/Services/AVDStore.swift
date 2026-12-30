@@ -228,6 +228,50 @@ public final class AVDStore: @unchecked Sendable {
         return result
     }
 
+    /// LDPlayer / MuMu-style auto-incrementing default naming: `DroidDeck-1`, `DroidDeck-2`, ...
+    public static func suggestNewInstanceNames(
+        existingIds: Set<String>,
+        existingDisplayNames: Set<String>
+    ) -> (displayName: String, avdId: String) {
+        var index = 1
+        while true {
+            let name = "DroidDeck-\(index)"
+            let id = "DroidDeck_\(index)"
+            if !existingDisplayNames.contains(name) && !existingIds.contains(id) {
+                return (name, id)
+            }
+            index += 1
+        }
+    }
+
+    /// Smart clone naming: if cloning `DroidDeck-1`, suggests `DroidDeck-2`;
+    /// if cloning a custom name like `游戏主号`, suggests `游戏主号-1`, `游戏主号-2`, ...
+    public static func suggestClonedInstanceNames(
+        sourceDisplayName: String,
+        sourceAvdId: String,
+        existingIds: Set<String>,
+        existingDisplayNames: Set<String>
+    ) -> (displayName: String, avdId: String) {
+        if sourceDisplayName.range(of: #"^DroidDeck-\d+$"#, options: .regularExpression) != nil {
+            return suggestNewInstanceNames(
+                existingIds: existingIds,
+                existingDisplayNames: existingDisplayNames
+            )
+        }
+
+        let baseId = sanitizeAvdId(sourceAvdId)
+        let effectiveBaseId = baseId.isEmpty ? "DroidDeck" : baseId
+        var index = 1
+        while true {
+            let name = "\(sourceDisplayName)-\(index)"
+            let id = "\(effectiveBaseId)_\(index)"
+            if !existingDisplayNames.contains(name) && !existingIds.contains(id) {
+                return (name, id)
+            }
+            index += 1
+        }
+    }
+
     // MARK: - Create Fresh AVD
 
     public func createNewAVD(

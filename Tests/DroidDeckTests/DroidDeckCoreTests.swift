@@ -117,6 +117,38 @@ struct DroidDeckCoreTests {
         #expect(AVDStore.nextAvailablePort(usedPorts: [], startingAt: 5555) == 5556)
     }
 
+    @Test("新建与克隆默认递增命名规则")
+    func instanceDefaultNaming() {
+        let first = AVDStore.suggestNewInstanceNames(existingIds: [], existingDisplayNames: [])
+        #expect(first.displayName == "DroidDeck-1")
+        #expect(first.avdId == "DroidDeck_1")
+
+        let second = AVDStore.suggestNewInstanceNames(
+            existingIds: ["DroidDeck_1"],
+            existingDisplayNames: ["DroidDeck-1"]
+        )
+        #expect(second.displayName == "DroidDeck-2")
+        #expect(second.avdId == "DroidDeck_2")
+
+        let cloneDefault = AVDStore.suggestClonedInstanceNames(
+            sourceDisplayName: "DroidDeck-1",
+            sourceAvdId: "DroidDeck_1",
+            existingIds: ["DroidDeck_1", "DroidDeck_2"],
+            existingDisplayNames: ["DroidDeck-1", "DroidDeck-2"]
+        )
+        #expect(cloneDefault.displayName == "DroidDeck-3")
+        #expect(cloneDefault.avdId == "DroidDeck_3")
+
+        let cloneCustom = AVDStore.suggestClonedInstanceNames(
+            sourceDisplayName: "游戏主号",
+            sourceAvdId: "GameMain",
+            existingIds: ["GameMain", "GameMain_1"],
+            existingDisplayNames: ["游戏主号", "游戏主号-1"]
+        )
+        #expect(cloneCustom.displayName == "游戏主号-2")
+        #expect(cloneCustom.avdId == "GameMain_2")
+    }
+
     @Test("AVD 新建、APFS 秒级克隆、锁清理与删除")
     func createCloneAndDeleteAVD() async throws {
         let tempRoot = try makeTempDir()
