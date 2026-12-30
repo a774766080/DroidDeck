@@ -138,8 +138,13 @@ public final class ProcessMonitor: Sendable {
 
     private static func isEmulator(_ pid: Int32) -> Bool {
         var path = [CChar](repeating: 0, count: 4096)
-        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
-        return URL(fileURLWithPath: String(cString: path)).lastPathComponent.hasPrefix("qemu-system-")
+        if proc_pidpath(pid, &path, UInt32(path.count)) > 0 {
+            return URL(fileURLWithPath: String(cString: path)).lastPathComponent.hasPrefix("qemu-system-")
+        }
+        // Replacing the app unlinks its old executable while detached QEMU keeps
+        // running. Only recover ENOENT using the kernel's process name, never argv.
+        guard errno == ENOENT, proc_name(pid, &path, UInt32(path.count)) > 0 else { return false }
+        return String(cString: path) == "qemu-system-aarch64-headless"
     }
 
     public static func current(_ process: RunningProcessInfo) -> Bool {

@@ -70,6 +70,35 @@ struct DroidDeckCoreTests {
         #expect(confMap["loc\\latitude"] == "37.422")
     }
 
+    @Test("覆盖安装移除旧可执行文件后，仍识别原内置引擎，拒绝无关进程和已退出的 PID")
+    func detachedEngineAfterUpdate() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for name in ["qemu-system-aarch64-headless", "unrelated-helper"] {
+            // Simulate replacing the bundle without starting a VM or touching a real AVD.
+            let file = root.appendingPathComponent(name)
+            try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: file)
+            let child = Process()
+            child.executableURL = file
+            child.arguments = ["15"]
+            try child.run()
+            defer {
+                if child.isRunning { child.terminate() }
+                child.waitUntilExit()
+            }
+            let row = RunningProcessInfo(pid: child.processIdentifier, ppid: getpid(), avdId: "fixture",
+                                         port: 5554, isHeadless: true, rssMB: 0, cpuPercent: 0,
+                                         commandLine: "qemu-system-aarch64-headless -avd fixture -port 5554")
+            let expected = name == "qemu-system-aarch64-headless"
+            #expect(ProcessMonitor.current(row) == expected)
+            try FileManager.default.removeItem(at: file)
+            #expect(ProcessMonitor.current(row) == expected)
+            child.terminate()
+            child.waitUntilExit()
+            #expect(!ProcessMonitor.current(row))
+        }
+    }
+
     @Test("ps 进程解析精准区分有窗口与无窗口 headless 实例")
     func parseQemuProcessesDistinguishesGUIAndHeadless() {
         let samplePS = """
