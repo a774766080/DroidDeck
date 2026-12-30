@@ -261,6 +261,9 @@ private final class PlayerRailButton: NSButton {
 
 @MainActor
 final class NativePlayerWindowController: NSWindowController, NSWindowDelegate {
+    private static let railWidth: CGFloat = 46
+    private static let minimumCanvasWidth: CGFloat = 220
+    private static let minimumCanvasHeight: CGFloat = 300
     let canvas = NativePlayerCanvas()
     let endpoint: EmulatorEndpoint
     private let statusCard = NSView()
@@ -289,7 +292,7 @@ final class NativePlayerWindowController: NSWindowController, NSWindowDelegate {
         let railWidth: CGFloat = 46
         let height = min(780, (NSScreen.main?.visibleFrame.height ?? 900) - 96)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: max(320, height * 9 / 16) + railWidth, height: height),
+            contentRect: NSRect(x: 0, y: 0, width: max(320, height * 9 / 16) + Self.railWidth, height: height),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered, defer: false
         )
@@ -299,7 +302,8 @@ final class NativePlayerWindowController: NSWindowController, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.backgroundColor = NSColor(calibratedRed: 0.068, green: 0.078, blue: 0.096, alpha: 1)
         window.isReleasedWhenClosed = false
-        window.contentMinSize = NSSize(width: 260, height: 340)
+        window.contentMinSize = NSSize(width: Self.railWidth + Self.minimumCanvasWidth,
+                                       height: Self.minimumCanvasHeight)
         super.init(window: window)
         window.delegate = self
         guard let root = window.contentView else { return }
@@ -471,6 +475,51 @@ final class NativePlayerWindowController: NSWindowController, NSWindowDelegate {
 
     required init?(coder: NSCoder) { nil }
 
+    /// Keep the Android canvas proportional while leaving the tool rail at a fixed width.
+    /// AppKit's contentAspectRatio cannot express this because the rail is outside the
+    /// Android image, so constrain the proposed frame through the window delegate.
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard let geometry = canvas.geometry,
+              geometry.width > 0, geometry.height > 0 else { return frameSize }
+
+        let proposedContent = sender.contentRect(forFrameRect: NSRect(origin: .zero, size: frameSize)).size
+        let currentContent = sender.contentRect(forFrameRect: sender.frame).size
+        let aspect = CGFloat(geometry.width) / CGFloat(geometry.height)
+        let widthDelta = abs(proposedContent.width - currentContent.width)
+        let heightDelta = abs(proposedContent.height - currentContent.height)
+
+        let canvasWidth: CGFloat
+        let canvasHeight: CGFloat
+        if widthDelta >= heightDelta {
+            canvasWidth = max(Self.minimumCanvasWidth, proposedContent.width - Self.railWidth)
+            canvasHeight = canvasWidth / aspect
+        } else {
+            canvasHeight = max(Self.minimumCanvasHeight, proposedContent.height)
+            canvasWidth = canvasHeight * aspect
+        }
+
+        let content = NSRect(origin: .zero,
+                             size: NSSize(width: canvasWidth + Self.railWidth, height: canvasHeight))
+        return sender.frameRect(forContentRect: content).size
+    }
+
+    private func resizeCanvasForGeometry() {
+        guard let window, let geometry = canvas.geometry,
+              geometry.width > 0, geometry.height > 0 else { return }
+        let content = window.contentRect(forFrameRect: window.frame)
+        let canvasHeight = max(Self.minimumCanvasHeight, content.height)
+        let canvasWidth = max(Self.minimumCanvasWidth,
+                              canvasHeight * CGFloat(geometry.width) / CGFloat(geometry.height))
+        let desired = NSRect(origin: window.frame.origin,
+                             size: senderFrameSize(window: window, contentSize: NSSize(width: canvasWidth + Self.railWidth,
+                                                                                        height: canvasHeight)))
+        window.setFrame(desired, display: true)
+    }
+
+    private func senderFrameSize(window: NSWindow, contentSize: NSSize) -> NSSize {
+        window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
+    }
+
     @objc private func press(_ sender: NSButton) {
         guard let key = sender.identifier?.rawValue else { return }
         switch key {
@@ -638,7 +687,11 @@ final class NativePlayerWindowController: NSWindowController, NSWindowDelegate {
     private func display(_ frame: EmulatorFrame, input: PlayerInputQueue) throws {
         try Task.checkCancellation()
         guard !closed else { throw CancellationError() }
+        let previous = canvas.geometry
         try canvas.present(frame)
+        if previous?.width != canvas.geometry?.width || previous?.height != canvas.geometry?.height {
+            resizeCanvasForGeometry()
+        }
         if canvas.input == nil {
             failures = 0
             canvas.input = input

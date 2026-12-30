@@ -45,7 +45,8 @@ public final class WindowArranger: Sendable {
         columns: Int,
         preferredWidth: Int,
         gap: Int,
-        chromeHeight: Int = 38
+        chromeHeight: Int = 38,
+        chromeWidth: Int = 0
     ) -> [GridWindowFrame] {
         guard !items.isEmpty else { return [] }
         let safeCols = max(1, min(columns, items.count))
@@ -61,11 +62,13 @@ public final class WindowArranger: Sendable {
 
             let aspect = Double(max(1, item.lcdHeight)) / Double(max(1, item.lcdWidth))
             var targetW = min(preferredWidth, maxCellWidth)
-            var targetH = Int((Double(targetW) * aspect).rounded()) + chromeHeight
+            let canvasWidth = max(100, targetW - chromeWidth)
+            var targetH = Int((Double(canvasWidth) * aspect).rounded()) + chromeHeight
 
             if targetH > maxCellHeight {
                 targetH = maxCellHeight
-                targetW = max(220, Int((Double(max(100, targetH - chromeHeight)) / aspect).rounded()))
+                targetW = max(chromeWidth + 100,
+                              Int((Double(max(100, targetH - chromeHeight)) / aspect).rounded()) + chromeWidth)
             }
 
             let cellX = screenOriginX + gap + col * (maxCellWidth + gap)
@@ -145,6 +148,7 @@ public final class WindowArranger: Sendable {
             preferredWidth: settings.gridWindowWidth,
             gap: settings.gridGap,
             chromeHeight: nativeWindows.isEmpty ? 38 : 70
+            ,chromeWidth: nativeWindows.isEmpty ? 0 : 47
         )
 
         var arranged = 0

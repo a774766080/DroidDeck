@@ -278,6 +278,13 @@ struct DroidDeckCoreTests {
             #expect(f.x + f.width <= 1440)
             #expect(f.y + f.height <= 900)
         }
+
+        let native = WindowArranger.computeGridFrames(
+            items: [("native", 1, 720, 1280)], screenOriginX: 0, screenTopY: 0,
+            screenWidth: 1440, screenHeight: 900, columns: 1, preferredWidth: 360,
+            gap: 16, chromeHeight: 70, chromeWidth: 47
+        )[0]
+        #expect(abs(Double(native.width - 47) / Double(native.height - 70) - 720.0 / 1280.0) < 0.01)
     }
 
     @Test("额外启动参数带引号拆分")
