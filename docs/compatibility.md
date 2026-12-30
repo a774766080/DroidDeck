@@ -1,6 +1,24 @@
 # Android Emulator 兼容性记录
 
-## 复现方式
+## 2026-12-30 内置引擎复测
+
+本机 Apple M1 Pro、16 GiB、macOS 27.3、Swift 6.4.4。无需安装完整的外部 SDK 或创建持久 AVD。项目中需有准备好的 Runtime 和可读的 API 25 默认 ARM64 镜像，双开探针还需 JDK 的 keytool 和 jarsigner。本轮使用 JDK 17。
+
+```zsh
+swift test
+make probe-static
+make package
+scripts/release-audit --app dist/DroidDeck.app
+export DROIDDECK_RUNTIME="$PWD/dist/DroidDeck.app/Contents/Resources/Runtime"
+scripts/probe-emulator --bundled --live --swift
+scripts/probe-emulator --bundled --live --dual
+```
+
+不指定 `DROIDDECK_RUNTIME` 时，内置模式使用仓库的 Runtime。默认镜像根目录为 `~/Library/Application Support/DroidDeck/SDK`，可用 `DROIDDECK_IMAGE_SDK` 指向其他包含 `system-images` 的 SDK 根目录。探针临时复制 API 25 镜像，创建独立配置和用户数据，结束后清理本轮实例和临时目录。
+
+末轮 70 项常规测试通过。两项单独启用的联调均通过，打包副本的静态帧流 3 秒样本为 64.0 FPS，P95 帧间隔 18.7 ms，序列跳号 0。双开在 5556 和 5558 端口通过单包与分包目标隔离、窗口排版、输入、十轮关窗再开、重新发现及停止验证。样本不足以报告长期资源占用、启动时间分位数或游戏表现。详见[优化验收报告](PRODUCT_REVIEW.md)。
+
+## 外部 SDK 复现方式
 
 ```zsh
 make probe-static
@@ -34,4 +52,4 @@ scripts/probe-emulator --live --avd example_avd --auth token
 
 - 本机发现文件为 `pid_<pid>.ini`，同时兼容 `pid_<pid>_info.ini`。键值只按第一个等号分隔。此前探针误删了令牌末尾的填充字符，导致误报鉴权失败。令牌不进入命令行和日志，RPC 异常只打印状态码。
 - Swift 已建立真实鉴权通道。已验证被动重连、取消后的资源释放、颜色与行方向、旋转、剪贴板、双实例、目标隔离和 MMAP 文件创建、复制、取消清理。Metal 绘制仍是可选性能优化，不影响当前功能链路。
-- 启动前会检查 SDK 根目录、emulator、adb、实例系统镜像和自定义 Root Ramdisk。全局原生播放开关关闭时不添加 gRPC 和 `-no-window` 参数，作为发布回退路径。
+- 启动前会检查 SDK 根目录、emulator、adb、实例系统镜像和自定义 Root Ramdisk。外部完整 SDK 可关闭原生播放使用 Qt。内置精简版没有 Qt，前台启动需要启用原生播放。

@@ -102,6 +102,36 @@ public final class EmulatorController: Sendable {
         return args
     }
 
+    // Run the same checks before stopping a working guest and again before spawning.
+    static func preflight(
+        _ instance: EmulatorInstance, headless: Bool, settings: GlobalSettings, runtime: ResolvedEngineRuntime,
+        availableBytes: (String) -> Int64? = { path in
+            let attributes = try? FileManager.default.attributesOfFileSystem(forPath: path)
+            return (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
+        }
+    ) throws -> SDKEnvironmentReport {
+        let report = SDKEnvironmentChecker.inspect(settings: settings, instance: instance, runtime: runtime)
+        guard report.isReady else {
+            throw EmulatorControllerError.sdkEnvironment(report.issues.joined(separator: "\n"))
+        }
+        if runtime.isBundled && instance.config.abiType != "arm64-v8a" {
+            throw EmulatorControllerError.sdkEnvironment("内置引擎仅支持 ARM64。请使用 arm64-v8a 镜像创建实例。")
+        }
+        if usesNativeWindow(instance, enabled: settings.nativePlayerEnabled) {
+            try validateNativeArguments(instance.profile.extraArgs)
+        } else if runtime.isBundled && !headless {
+            throw EmulatorControllerError.sdkEnvironment("内置引擎没有 Qt 窗口，请在全局和实例设置中启用原生播放窗口，或选择后台启动。")
+        }
+        guard (5554...5680).contains(instance.profile.preferredPort), instance.profile.preferredPort.isMultiple(of: 2) else {
+            throw EmulatorControllerError.sdkEnvironment("请在实例设置中选择 5554 至 5680 之间的偶数端口。")
+        }
+        if let bytes = availableBytes(instance.avdDirPath), bytes < 5_000_000_000 {
+            let mb = max(0, bytes / 1_000_000)
+            throw EmulatorControllerError.sdkEnvironment("实例所在磁盘仅剩 \(mb) MB，请释放空间至至少 5 GB 后重试（\(instance.avdDirPath)）。")
+        }
+        return report
+    }
+
     public func start(
         instance: EmulatorInstance,
         headless: Bool,
@@ -109,17 +139,13 @@ public final class EmulatorController: Sendable {
         activePorts: Set<Int>
     ) async throws -> (port: Int, pid: Int32) {
         let runtime = EngineRuntimeResolver.resolve(settings: settings)
-        let environment = SDKEnvironmentChecker.inspect(settings: settings, instance: instance, runtime: runtime)
-        guard environment.isReady else {
-            throw EmulatorControllerError.sdkEnvironment(environment.issues.joined(separator: "\n"))
-        }
+        let environment = try Self.preflight(instance, headless: headless, settings: settings, runtime: runtime)
         let emuPath = environment.emulatorPath
         let adbPath = environment.adbPath
         let imageSDKRoot = environment.sdkRoot
         EngineRuntimeResolver.ensureValidSDKRootLayout(sdkRoot: imageSDKRoot, runtime: runtime)
 
         let nativePlayer = Self.usesNativeWindow(instance, enabled: settings.nativePlayerEnabled)
-        if nativePlayer { try Self.validateNativeArguments(instance.profile.extraArgs) }
         let snapshot = await processMonitor.poll(adbPath: adbPath)
         guard snapshot.valid else { throw TransportError.unavailable }
         guard snapshot.runningByAvd[instance.id] == nil else {
@@ -210,10 +236,9 @@ public final class EmulatorController: Sendable {
         toHeadless: Bool,
         settings: GlobalSettings
     ) async throws -> (port: Int, pid: Int32) {
-        if settings.nativePlayerEnabled && instance.profile.useNativeWindow != false {
-            try Self.validateNativeArguments(instance.profile.extraArgs)
-        }
-        try await stop(instance: instance, adbPath: settings.adbPath)
+        let runtime = EngineRuntimeResolver.resolve(settings: settings)
+        let report = try Self.preflight(instance, headless: toHeadless, settings: settings, runtime: runtime)
+        try await stop(instance: instance, adbPath: report.adbPath)
         // Brief pause to let QEMU release AVD lock files cleanly
         try? await Task.sleep(nanoseconds: 700_000_000)
         return try await start(

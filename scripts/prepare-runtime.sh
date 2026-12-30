@@ -66,7 +66,7 @@ codesign -vvv "${TMP_DIR}/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headl
 codesign -vvv "${TMP_DIR}/platform-tools/adb"
 
 # Quick smoke test of trimmed binaries
-EMU_VER="$("${TMP_DIR}/emulator/emulator" -version 2>&1 || true)"
+EMU_VER="$("${TMP_DIR}/emulator/emulator" -no-window -version 2>&1)"
 ADB_VER="$("${TMP_DIR}/platform-tools/adb" version 2>&1)"
 echo "$EMU_VER" | head -n 2
 echo "$ADB_VER" | head -n 2

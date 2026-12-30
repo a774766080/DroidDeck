@@ -1,6 +1,6 @@
 # DroidDeck · 原生模拟器架构与演进路线
 
-**当前状态**　已完成原生播放窗口、多开手势同步、可视化键鼠映射、现代化 UI 重构、**内置精简 Google 模拟器引擎 + ADB** 以及 **Google 官方系统镜像在线下载中心**（57 项单元测试全部通过）。开发验收记录见 [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md)。
+**当前状态**　已完成原生播放窗口、多开手势同步、可视化键鼠映射、现代化 UI 重构、**内置精简 Google 模拟器引擎 + ADB** 以及 **Google 官方系统镜像在线下载中心**（[最近一次测试与优化记录](PRODUCT_REVIEW.md)）。开发验收记录见 [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md)。
 
 ## 目标与范围
 

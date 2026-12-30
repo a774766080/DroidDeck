@@ -6,14 +6,69 @@ public final class ToolboxService: Sendable {
 
     // MARK: - Batch APK Installation
 
+    static func apkResult(_ result: CommandResult, target: EmulatorInstance) -> APKInstallResult {
+        let output = (result.stdout + "\n" + result.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+        let success = result.succeeded && output.split(whereSeparator: \.isNewline).contains {
+            $0.trimmingCharacters(in: .whitespaces) == "Success"
+        }
+        let fallback = output.isEmpty ? "安装失败（退出码 \(result.exitCode)），请检查 ADB 连接后重试。" : output
+        let hint = success ? nil : installHint(output, config: target.config)
+        return APKInstallResult(avdId: target.id, displayName: target.config.displayName, success: success,
+                                message: success ? "安装成功" : (hint ?? fallback),
+                                details: hint == nil ? nil : output)
+    }
+
+    private static func installHint(_ output: String, config: AVDConfig) -> String? {
+        let code = output.firstMatch(of: #/INSTALL_(?:FAILED|PARSE_FAILED)_[A-Z0-9_]+/#)?.output
+        switch code {
+        case "INSTALL_FAILED_NO_MATCHING_ABIS", "INSTALL_FAILED_CPU_ABI_INCOMPATIBLE":
+            return "应用的原生库与实例架构不匹配。请选择支持 \(config.abiType) 的 APK 或通用版。"
+        case "INSTALL_FAILED_OLDER_SDK":
+            return "此应用需要更高版本的 Android（当前 \(config.target)）。请在系统镜像管理中下载符合要求的镜像并新建实例。"
+        case "INSTALL_FAILED_INSUFFICIENT_STORAGE":
+            return "Android 实例内存储不足。请在该实例的系统设置中释放存储空间后重试。"
+        case "INSTALL_FAILED_UPDATE_INCOMPATIBLE", "INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES":
+            return "更新签名不匹配。请使用与已安装版本签名一致的 APK，避免卸载丢失数据。"
+        case "INSTALL_FAILED_VERSION_DOWNGRADE":
+            return "已安装版本较新。请选择相同或更高版本的 APK。"
+        case "INSTALL_FAILED_MISSING_SPLIT":
+            return "缺少分包组件。请在「安装 APK」中同时选择同一版本的基础包和所需分包，或使用完整单文件 APK。"
+        case "INSTALL_FAILED_INVALID_APK", "INSTALL_PARSE_FAILED_NOT_APK", "INSTALL_PARSE_FAILED_NO_CERTIFICATES":
+            return "安装包无效或缺少签名。请重新获取完整且已签名的 APK。"
+        default:
+            if output.localizedCaseInsensitiveContains("device offline") {
+                return "设备已离线。请等待实例恢复连接并完成开机后重试。"
+            }
+            return nil
+        }
+    }
+
     public func installAPK(
         apkURL: URL,
+        targets: [EmulatorInstance],
+        adbPath: String
+    ) async -> [APKInstallResult] {
+        await installAPK(apkURLs: [apkURL], targets: targets, adbPath: adbPath)
+    }
+
+    static func installArguments(serial: String, files: [URL]) -> [String]? {
+        guard !files.isEmpty, Set(files.map(\.standardizedFileURL)).count == files.count,
+              files.allSatisfy({ $0.isFileURL && $0.pathExtension.lowercased() == "apk" }) else { return nil }
+        return ["-s", serial, files.count == 1 ? "install" : "install-multiple", "-r"] + files.map(\.path)
+    }
+
+    public func installAPK(
+        apkURLs: [URL],
         targets: [EmulatorInstance],
         adbPath: String
     ) async -> [APKInstallResult] {
         await withTaskGroup(of: APKInstallResult.self) { group in
             for target in targets {
                 group.addTask {
+                    guard target.state.bootCompleted else {
+                        return APKInstallResult(avdId: target.id, displayName: target.config.displayName,
+                                                success: false, message: "实例未完成开机或已离线。请等待系统就绪后重试。")
+                    }
                     guard let serial = target.state.adbSerial, let process = target.process,
                           process.pid == target.state.pid, process.port == target.state.activePort,
                           process.avdId == target.id, await ProcessMonitor.matchesGuest(process, adbPath: adbPath) else {
@@ -24,19 +79,16 @@ public final class ToolboxService: Sendable {
                             message: "无法核对目标实例，已取消安装"
                         )
                     }
+                    guard let arguments = Self.installArguments(serial: serial, files: apkURLs) else {
+                        return APKInstallResult(avdId: target.id, displayName: target.config.displayName,
+                                                success: false, message: "请选择有效且不重复的 APK 文件。")
+                    }
                     let res = await ShellRunner.run(
                         executable: adbPath,
-                        arguments: ["-s", serial, "install", "-r", apkURL.path],
+                        arguments: arguments,
                         timeoutSeconds: 120
                     )
-                    let combined = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let ok = res.succeeded && combined.contains("Success")
-                    return APKInstallResult(
-                        avdId: target.config.avdId,
-                        displayName: target.config.displayName,
-                        success: ok,
-                        message: ok ? "安装成功" : (combined.isEmpty ? "安装失败（退出码 \(res.exitCode)）" : combined)
-                    )
+                    return Self.apkResult(res, target: target)
                 }
             }
 

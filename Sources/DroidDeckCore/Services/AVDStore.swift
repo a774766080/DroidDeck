@@ -70,10 +70,8 @@ public final class AVDStore: @unchecked Sendable {
                         continue
                     }
                     for abiDir in abiDirs where !abiDir.lastPathComponent.hasPrefix(".") {
-                        let systemImg = abiDir.appendingPathComponent("system.img")
-                        guard fileManager.fileExists(atPath: systemImg.path) else { continue }
                         let relPath = "system-images/\(apiDir.lastPathComponent)/\(tagDir.lastPathComponent)/\(abiDir.lastPathComponent)/"
-                        guard seen.insert(relPath).inserted else { continue }
+                        guard validImage(relPath, root: root), seen.insert(relPath).inserted else { continue }
                         let versionLabel = Self.androidVersionName(for: apiLevel)
                         let displayName = "\(versionLabel) (API \(apiLevel) · \(tagDir.lastPathComponent) · \(abiDir.lastPathComponent))"
                         results.append(SystemImageInfo(
@@ -91,6 +89,13 @@ public final class AVDStore: @unchecked Sendable {
             if $0.apiLevel != $1.apiLevel { return $0.apiLevel > $1.apiLevel }
             return $0.relativePath < $1.relativePath
         }
+    }
+
+    private func validImage(_ relative: String, root: String) -> Bool {
+        guard root.hasPrefix("/"), let directory = EngineRuntimeResolver.safeSystemImageDirectory(
+            relative, in: URL(fileURLWithPath: root, isDirectory: true)
+        ) else { return false }
+        return EngineRuntimeResolver.isReadableRegularFile(directory.appendingPathComponent("system.img").path, fileManager)
     }
 
     private static func androidVersionName(for api: Int) -> String {
@@ -285,8 +290,7 @@ public final class AVDStore: @unchecked Sendable {
         try validateNewAvdId(config.avdId)
         let candidateRoots = [sdkRoot] + additionalImageRoots
         let hasImage = candidateRoots.contains { root in
-            let imgPath = URL(fileURLWithPath: root).appendingPathComponent(config.systemImageRelPath)
-            return fileManager.fileExists(atPath: imgPath.path)
+            validImage(config.systemImageRelPath, root: root)
         }
         guard hasImage else {
             let fallbackPath = URL(fileURLWithPath: sdkRoot).appendingPathComponent(config.systemImageRelPath).path

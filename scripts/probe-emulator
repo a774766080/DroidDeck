@@ -12,13 +12,17 @@ dual=0
 avd=""
 probe_avd=""
 auth=token
+bundled=0
 
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/probe-emulator [--static]
+  scripts/probe-emulator [--static] [--bundled]
+  scripts/probe-emulator --live --bundled [--swift | --dual]
   scripts/probe-emulator --live --avd AVD_NAME [--swift | --dual | --auth token|none]
 
+--bundled uses the trimmed Runtime and a disposable API 25 profile.
+Set DROIDDECK_RUNTIME to test an app bundle’s Runtime.
 Static mode only inspects the installed emulator and controller proto.
 Live mode creates a disposable API 25 AVD from the named profile.
 The reference client uses uv. --swift tests the app transport. --dual
@@ -33,6 +37,7 @@ while (( $# )); do
   fi
   case "$1" in
     --static) mode=static ;;
+    --bundled) bundled=1 ;;
     --live) mode=live ;;
     --swift) client=swift ;;
     --dual) client=swift; dual=1 ;;
@@ -45,10 +50,24 @@ while (( $# )); do
 done
 
 fail() { print -u2 "probe-emulator: $*"; exit 1; }
+if [[ "$mode" == static && -z "${ANDROID_SDK_ROOT:-}" && -z "${ANDROID_HOME:-}" &&
+      ! -x "$EMULATOR" && -x "$repo/Runtime/emulator/emulator" ]]; then
+  bundled=1
+fi
+version_args=(-version)
+if (( bundled )); then
+  [[ -z "$avd" ]] || fail "--bundled generates its own AVD"
+  SDK_ROOT="${DROIDDECK_RUNTIME:-$repo/Runtime}"
+  SDK_ROOT="${SDK_ROOT:A}"
+  EMULATOR="$SDK_ROOT/emulator/emulator"
+  PROTO="$SDK_ROOT/emulator/lib/emulator_controller.proto"
+  version_args=(-no-window -version)
+  avd=BundledProbe
+fi
 [[ -f "$EMULATOR" && -x "$EMULATOR" ]] || fail "emulator not executable: $EMULATOR"
 [[ -f "$PROTO" ]] || fail "controller proto not found: $PROTO"
 
-version="$("$EMULATOR" -version 2>&1)" || fail "emulator -version failed"
+version="$("$EMULATOR" "${version_args[@]}" 2>&1)" || fail "emulator -version failed"
 version="$(grep -E 'Android emulator version [0-9]+' <<<"$version")" || fail "unrecognized emulator version"
 print "SDK root: $SDK_ROOT"
 print "Emulator: $version"
@@ -121,7 +140,7 @@ cleanup() {
     # Detached QEMU children survive the test runner. Only touch this run's UUIDs.
     for name in "$probe_avd" "$probe_avd-B"; do
       [[ -f "$client_dir/$name.log" ]] || continue
-      for child in $(ps -axo pid=,command= | awk -v id="$name" '$2 ~ /qemu-system-/ && $3 == "-avd" && $4 == id { print $1 }'); do
+      for child in $(ps -axww -o pid=,command= | LC_ALL=C awk -v id="$name" '$2 ~ /qemu-system-/ && $3 == "-avd" && $4 == id { print $1 }'); do
         kill -TERM "$child" 2>/dev/null
         for _ in {1..35}; do kill -0 "$child" 2>/dev/null || break; sleep 0.2; done
         if [[ "$(ps -p "$child" -o command=)" == *" -avd $name -port "* ]]; then
@@ -155,7 +174,38 @@ for p in range(5554,5683,2):
 else: raise SystemExit('no console port available')
 PY
 )
-base_ini="$HOME/.android/avd/$avd.ini"
+if (( bundled )); then
+  # Keep the original SDK and the user's AVD registry untouched.
+  template="$client_dir/template"
+  image="system-images/android-25/default/arm64-v8a"
+  source_root="${DROIDDECK_IMAGE_SDK:-$HOME/Library/Application Support/DroidDeck/SDK}"
+  [[ -d "$source_root/$image" ]] || fail "missing API 25 image in $source_root"
+  SDK_ROOT="$client_dir/sdk"
+  mkdir -p "$template" "$SDK_ROOT/platforms" "$SDK_ROOT/${image:h}"
+  ln -s "${EMULATOR:h}" "$SDK_ROOT/emulator"
+  ln -s "${ADB:h}" "$SDK_ROOT/platform-tools"
+  /bin/cp -cR "$source_root/$image" "$SDK_ROOT/$image"
+  export ANDROID_SDK_ROOT="$SDK_ROOT" ANDROID_HOME="$SDK_ROOT"
+  base_ini="$template/probe.ini"
+  print "path=$template" > "$base_ini"
+  cat > "$template/config.ini" <<EOF
+image.sysdir.1 = $image/
+abi.type = arm64-v8a
+tag.id = default
+hw.cpu.arch = arm64
+hw.cpu.ncore = 2
+hw.lcd.width = 720
+hw.lcd.height = 1280
+hw.lcd.density = 320
+hw.ramSize = 1024
+hw.gpu.enabled = yes
+hw.gpu.mode = host
+hw.keyboard = yes
+hw.mainKeys = no
+EOF
+else
+  base_ini="$HOME/.android/avd/$avd.ini"
+fi
 [[ -f "$base_ini" ]] || fail "AVD ini not found: $base_ini"
 base_dir=$(awk '/^path=/{sub(/^path=/,""); print; exit}' "$base_ini")
 [[ -d "$base_dir" ]] || fail "AVD directory not found: $base_dir"

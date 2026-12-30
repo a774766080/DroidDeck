@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 public struct RemoteSystemImage: Identifiable, Hashable, Sendable {
@@ -43,6 +44,7 @@ public enum SystemImageInstallerError: LocalizedError {
     case checksumMismatch(expected: String, actual: String)
     case extractFailed(String)
     case invalidArchiveLayout
+    case replacementFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -57,7 +59,9 @@ public enum SystemImageInstallerError: LocalizedError {
         case .extractFailed(let detail):
             return "解压系统镜像失败：\(detail)"
         case .invalidArchiveLayout:
-            return "解压后的镜像目录缺少 system.img"
+            return "镜像缺少有效的 system.img 或 ramdisk.img，请刷新列表后重新下载。"
+        case .replacementFailed(let detail):
+            return "无法安全替换镜像，已保留原目录。请检查磁盘空间和目录权限后重试（\(detail)）。"
         }
     }
 }
@@ -110,17 +114,12 @@ public final class SystemImageInstaller: Sendable {
             guard raw.abi == "arm64-v8a",
                   raw.tag == "default",
                   allowedAPIs.contains(raw.apiLevel),
-                  !raw.urlString.isEmpty,
-                  raw.sizeBytes > 0 else {
-                continue
-            }
-            let fullURL: URL
-            if raw.urlString.hasPrefix("http://") || raw.urlString.hasPrefix("https://"),
-               let direct = URL(string: raw.urlString) {
-                fullURL = direct
-            } else if let rel = URL(string: raw.urlString, relativeTo: repositoryBaseURL)?.absoluteURL {
-                fullURL = rel
-            } else {
+                  raw.packagePath == "system-images;android-\(raw.apiLevel);default;arm64-v8a",
+                  raw.sizeBytes > 0,
+                  raw.sha1Hex.utf8.count == 40, raw.sha1Hex.allSatisfy(\.isHexDigit),
+                  let fullURL = URL(string: raw.urlString, relativeTo: repositoryBaseURL)?.absoluteURL,
+                  fullURL.deletingLastPathComponent() == repositoryBaseURL,
+                  fullURL.pathExtension == "zip" else {
                 continue
             }
 
@@ -161,156 +160,94 @@ public final class SystemImageInstaller: Sendable {
         intoSDKRoot sdkRoot: String,
         onProgress: @escaping @Sendable (ImageDownloadProgress) -> Void
     ) async throws -> URL {
-        let fm = FileManager.default
-        let tempDir = fm.temporaryDirectory.appendingPathComponent("droiddeck-img-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tempDir) }
-
-        let zipURL = tempDir.appendingPathComponent(image.downloadURL.lastPathComponent)
-        onProgress(ImageDownloadProgress(
-            packagePath: image.packagePath,
-            stage: "正在连接 Google 服务器...",
-            fraction: 0.01,
-            downloadedBytes: 0,
-            totalBytes: image.sizeBytes
-        ))
-
-        try await downloadFile(
-            from: image.downloadURL,
-            to: zipURL,
-            expectedBytes: image.sizeBytes,
-            packagePath: image.packagePath,
-            onProgress: onProgress
-        )
-
         try Task.checkCancellation()
-
-        // SHA-1 integrity verification
-        if !image.sha1Hex.isEmpty {
-            onProgress(ImageDownloadProgress(
-                packagePath: image.packagePath,
-                stage: "正在校验镜像完整性 (SHA-1)...",
-                fraction: 0.88,
-                downloadedBytes: image.sizeBytes,
-                totalBytes: image.sizeBytes
-            ))
-            let actual = try Self.sha1Hex(of: zipURL)
-            if actual.lowercased() != image.sha1Hex.lowercased() {
-                throw SystemImageInstallerError.checksumMismatch(expected: image.sha1Hex, actual: actual)
-            }
+        onProgress(.init(packagePath: image.packagePath, stage: "正在连接 Google 服务器...",
+                         fraction: 0, downloadedBytes: 0, totalBytes: image.sizeBytes))
+        var request = URLRequest(url: image.downloadURL)
+        request.timeoutInterval = 60
+        request.setValue("DroidDeck/1.0", forHTTPHeaderField: "User-Agent")
+        let zipURL: URL
+        let response: URLResponse
+        do {
+            let progress = DownloadObserver(image: image, report: onProgress)
+            (zipURL, response) = try await URLSession.shared.download(for: request, delegate: progress)
+        } catch {
+            try Task.checkCancellation()
+            throw SystemImageInstallerError.downloadFailed(error.localizedDescription)
         }
+        defer { try? FileManager.default.removeItem(at: zipURL) }
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw SystemImageInstallerError.downloadFailed("HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)，请检查网络后重试。")
+        }
+        return try await installArchive(zipURL, image: image, sdkRoot: sdkRoot, onProgress: onProgress)
+    }
 
+    func installArchive(_ zipURL: URL, image: RemoteSystemImage, sdkRoot: String,
+                        onProgress: @escaping @Sendable (ImageDownloadProgress) -> Void) async throws -> URL {
+        try Task.checkCancellation()
+        let fm = FileManager.default
+        let attributes = try fm.attributesOfItem(atPath: zipURL.path)
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        guard size == image.sizeBytes else {
+            throw SystemImageInstallerError.downloadFailed("文件大小不符（收到 \(size) 字节，预期 \(image.sizeBytes) 字节），请刷新列表后重试。")
+        }
+        func stage(_ name: String, _ fraction: Double) {
+            onProgress(.init(packagePath: image.packagePath, stage: name, fraction: fraction,
+                             downloadedBytes: size, totalBytes: size))
+        }
+        stage("正在校验镜像完整性 (SHA-1)...", 0.88)
+        let actual = try Self.sha1Hex(of: zipURL)
+        guard actual == image.sha1Hex.lowercased() else {
+            throw SystemImageInstallerError.checksumMismatch(expected: image.sha1Hex, actual: actual)
+        }
         try Task.checkCancellation()
 
-        // Extract using macOS native ditto (preserves permissions & symlinks cleanly)
-        onProgress(ImageDownloadProgress(
-            packagePath: image.packagePath,
-            stage: "正在解压系统镜像...",
-            fraction: 0.93,
-            downloadedBytes: image.sizeBytes,
-            totalBytes: image.sizeBytes
-        ))
-        let extractDir = tempDir.appendingPathComponent("extracted", isDirectory: true)
-        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
-        let unzip = await ShellRunner.run(
-            executable: "/usr/bin/ditto",
-            arguments: ["-xk", zipURL.path, extractDir.path],
-            timeoutSeconds: 300
-        )
+        // Stage beside the destination so the final directory exchange is a single filesystem operation.
+        let root = URL(fileURLWithPath: sdkRoot, isDirectory: true)
+        guard let target = EngineRuntimeResolver.safeSystemImageDirectory(image.relativePath, in: root) else {
+            throw SystemImageInstallerError.replacementFailed("镜像路径超出 SDK 目录")
+        }
+        let parent = target.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        guard parent.resolvingSymlinksInPath().pathComponents.starts(with: root.resolvingSymlinksInPath().pathComponents) else {
+            throw SystemImageInstallerError.replacementFailed("镜像路径超出 SDK 目录")
+        }
+        let staging = parent.appendingPathComponent(".droiddeck-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: staging) }
+        stage("正在解压系统镜像...", 0.93)
+        let unzip = await ShellRunner.run(executable: "/usr/bin/ditto",
+            arguments: ["-xk", zipURL.path, staging.path], timeoutSeconds: 300)
+        try Task.checkCancellation()
         guard unzip.succeeded else {
             throw SystemImageInstallerError.extractFailed(unzip.stderr.isEmpty ? "ditto 退出码 \(unzip.exitCode)" : unzip.stderr)
         }
+        guard let payload = Self.findSystemImagePayloadDir(in: staging, fileManager: fm),
+              ["system.img", "ramdisk.img"].allSatisfy({ name in
+                  let file = payload.appendingPathComponent(name)
+                  return file.resolvingSymlinksInPath().pathComponents.starts(with: staging.resolvingSymlinksInPath().pathComponents)
+                      && EngineRuntimeResolver.isReadableRegularFile(file.path, fm)
+              }) else { throw SystemImageInstallerError.invalidArchiveLayout }
 
-        // Locate directory containing system.img (Google zips normally unpack into `arm64-v8a/system.img`)
-        guard let payloadDir = Self.findSystemImagePayloadDir(in: extractDir, fileManager: fm) else {
-            throw SystemImageInstallerError.invalidArchiveLayout
-        }
-
-        let targetDir = URL(fileURLWithPath: sdkRoot, isDirectory: true)
-            .appendingPathComponent(image.relativePath, isDirectory: true)
-        let parentDir = targetDir.deletingLastPathComponent()
-        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
-
-        if fm.fileExists(atPath: targetDir.path) {
-            try fm.removeItem(at: targetDir)
-        }
-        try fm.moveItem(at: payloadDir, to: targetDir)
-
-        // Remove quarantine attributes if any so macOS never blocks access
-        _ = await ShellRunner.run(
-            executable: "/usr/bin/xattr",
-            arguments: ["-dr", "com.apple.quarantine", targetDir.path],
-            timeoutSeconds: 10
-        )
-
-        onProgress(ImageDownloadProgress(
-            packagePath: image.packagePath,
-            stage: "安装完成",
-            fraction: 1.0,
-            downloadedBytes: image.sizeBytes,
-            totalBytes: image.sizeBytes
-        ))
-        return targetDir
+        try Self.commit(payload, to: target)
+        stage("安装完成", 1)
+        return target
     }
 
-    private func downloadFile(
-        from url: URL,
-        to destination: URL,
-        expectedBytes: Int64,
-        packagePath: String,
-        onProgress: @escaping @Sendable (ImageDownloadProgress) -> Void
-    ) async throws {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 60
-        request.setValue("DroidDeck/1.0", forHTTPHeaderField: "User-Agent")
-
-        let (bytes, response): (URLSession.AsyncBytes, URLResponse)
-        do {
-            (bytes, response) = try await URLSession.shared.bytes(for: request)
-        } catch {
-            throw SystemImageInstallerError.downloadFailed(error.localizedDescription)
-        }
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw SystemImageInstallerError.downloadFailed("HTTP \(http.statusCode)")
-        }
-
-        let total = response.expectedContentLength > 0 ? response.expectedContentLength : max(1, expectedBytes)
-        FileManager.default.createFile(atPath: destination.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: destination)
-        defer { try? handle.close() }
-
-        var buffer = Data()
-        buffer.reserveCapacity(262_144)
-        var downloaded: Int64 = 0
-        var lastReported = Date.distantPast
-
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            buffer.append(byte)
-            if buffer.count >= 131_072 {
-                try handle.write(contentsOf: buffer)
-                downloaded += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-
-                let now = Date()
-                if now.timeIntervalSince(lastReported) >= 0.15 {
-                    lastReported = now
-                    let frac = min(0.85, Double(downloaded) / Double(total) * 0.85)
-                    let dlStr = ByteCountFormatter.string(fromByteCount: downloaded, countStyle: .file)
-                    let totStr = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-                    onProgress(ImageDownloadProgress(
-                        packagePath: packagePath,
-                        stage: "正在从 Google 下载（\(dlStr) / \(totStr)）...",
-                        fraction: frac,
-                        downloadedBytes: downloaded,
-                        totalBytes: total
-                    ))
-                }
+    static func commit(_ payload: URL, to target: URL) throws {
+        try Task.checkCancellation()
+        let fm = FileManager.default
+        var directory: ObjCBool = false
+        let exists = fm.fileExists(atPath: target.path, isDirectory: &directory)
+        if exists {
+            guard directory.boolValue, (try target.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true else {
+                throw SystemImageInstallerError.replacementFailed("目标不是普通目录")
             }
         }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-            downloaded += Int64(buffer.count)
+        // On success the old directory is inside staging and its defer cleans it up.
+        let flags = exists ? RENAME_SWAP : RENAME_EXCL
+        guard renamex_np(payload.path, target.path, UInt32(flags)) == 0 else {
+            throw SystemImageInstallerError.replacementFailed(String(cString: strerror(errno)))
         }
     }
 
@@ -319,6 +256,7 @@ public final class SystemImageInstaller: Sendable {
         defer { try? handle.close() }
         var hasher = Insecure.SHA1()
         while true {
+            try Task.checkCancellation()
             let chunk = try handle.read(upToCount: 1_048_576) ?? Data()
             if chunk.isEmpty { break }
             hasher.update(data: chunk)
@@ -356,6 +294,32 @@ public final class SystemImageInstaller: Sendable {
         case 34: return "Android 14"
         case 35: return "Android 15"
         default: return "Android API \(api)"
+        }
+    }
+}
+
+// URLSession's async download API owns its completion handler. Observe the
+// single created task instead of relying on download delegate callbacks.
+private final class DownloadObserver: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private var observation: NSKeyValueObservation?
+    let image: RemoteSystemImage
+    let report: @Sendable (ImageDownloadProgress) -> Void
+
+    init(image: RemoteSystemImage, report: @escaping @Sendable (ImageDownloadProgress) -> Void) {
+        self.image = image
+        self.report = report
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        observation = task.observe(\.countOfBytesReceived, options: [.old, .new]) { [image, report] task, change in
+            guard let bytes = change.newValue, bytes > 0 else { return }
+            let total = image.sizeBytes
+            guard bytes <= total else { task.cancel(); return }
+            let percent = Double(bytes) / Double(total) * 100
+            guard Int(percent) > Int(Double(change.oldValue ?? 0) / Double(total) * 100) else { return }
+            let current = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            report(.init(packagePath: image.packagePath, stage: "正在下载（\(current) / \(image.formattedSize)）...",
+                         fraction: percent * 0.0085, downloadedBytes: bytes, totalBytes: total))
         }
     }
 }

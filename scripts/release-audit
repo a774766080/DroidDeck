@@ -48,8 +48,27 @@ valid_executable() {
   [[ -x "$bin" ]] && file "$bin" | grep -Eq 'Mach-O.*(arm64|universal|x86_64)'
 }
 valid_signature() { codesign --verify --deep --strict "$app" >/dev/null 2>&1; }
-no_sdk_bundle() {
-  ! find "$app/Contents" -type d \( -name sdk -o -name emulator -o -name platform-tools \) -print -quit | grep -q .
+runtime="$app/Contents/Resources/Runtime"
+no_full_sdk() {
+  local entry
+  while IFS= read -r -d '' entry; do
+    [[ "$entry" == "$runtime/emulator" || "$entry" == "$runtime/platform-tools" ]] || return 1
+  done < <(find "$app/Contents" -type d \
+    \( -iname sdk -o -name emulator -o -name platform-tools -o -name system-images -o -name build-tools -o -name cmdline-tools -o -name platforms \) -print0)
+  [[ -z "$(find "$app/Contents" -name system.img -print -quit)" ]]
+}
+valid_runtime() {
+  local qemu="$runtime/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless"
+  local bin
+  [[ ! -L "$runtime" && ! -e "$runtime/emulator/lib64/qt" ]] || return 1
+  for bin in "$qemu" "$runtime/emulator/emulator" "$runtime/platform-tools/adb" \
+             "$runtime/emulator/bin64/e2fsck" "$runtime/emulator/bin64/resize2fs"; do
+    [[ -f "$bin" && -x "$bin" && "${bin:A}" == "${runtime:A}/"* ]] || return 1
+  done
+  codesign --verify --strict "$qemu" 2>/dev/null &&
+  codesign --verify --strict "$runtime/platform-tools/adb" 2>/dev/null &&
+  codesign -d --entitlements :- "$qemu" 2>/dev/null | python3 -c \
+    'import plistlib,sys; sys.exit(plistlib.loads(sys.stdin.buffer.read()).get("com.apple.security.hypervisor") is not True)'
 }
 no_unexpected_writable_payload() {
   local bad
@@ -62,7 +81,10 @@ check "bundle structure" bundle_ok
 check "Info.plist identity" valid_plist
 check "native executable" valid_executable
 check "code signature" valid_signature
-check "SDK is not bundled" no_sdk_bundle
+check "no full SDK or system images" no_full_sdk
+if [[ -e "$runtime" || -L "$runtime" ]]; then
+  check "trimmed Runtime, QEMU and ADB signatures, hypervisor entitlement" valid_runtime
+fi
 check "bundle payload is not world-writable" no_unexpected_writable_payload
 
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || print unknown)

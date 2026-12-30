@@ -57,6 +57,10 @@ public final class ManagerViewModel: ObservableObject {
     private let players = NativePlayerCoordinator()
     private let imageInstaller = SystemImageInstaller()
     private var imageDownloadTask: Task<Void, Never>?
+    private var downloadID: UUID?
+    private var installingImagePath: String?
+    @Published public private(set) var cancellingDownload = false
+    @Published public var imageInstallError: String?
     @Published private var windowIDs = Set<String>()
     private var refreshID = 0
     @Published private var windowStatus = [String: String]()
@@ -150,9 +154,7 @@ public final class ManagerViewModel: ObservableObject {
         if pollTask == nil { startPolling() }
         self.store = mutableStore
         self.settings = mutableStore.settings
-        self.runtime = EngineRuntimeResolver.resolve(settings: settings)
-        let imgRoots = EngineRuntimeResolver.imageSearchRoots(settings: settings, managedImagesRoot: runtime.managedImagesRoot)
-        self.systemImages = avdStore.discoverSystemImages(in: imgRoots)
+        refreshEngineAndImages()
 
         // Preserve current live runtime states while reloading disk metadata
         let previousStates = Dictionary(uniqueKeysWithValues: instances.map { ($0.id, $0) })
@@ -301,6 +303,10 @@ public final class ManagerViewModel: ObservableObject {
     private func launch(_ item: EmulatorInstance, headless: Bool, restart: Bool) {
         let id = item.id
         guard operations[id] == nil, !item.readOnly else { return }
+        guard installingImagePath != Self.imageKey(item.config.systemImageRelPath) else {
+            showToast("该实例的系统镜像正在安装，请在安装完成后启动。", style: .warning)
+            return
+        }
         let activePorts = Set(instances.filter { $0.id != id }.compactMap { $0.state.activePort })
         let ticket = UUID()
         operations[id] = ticket
@@ -525,13 +531,27 @@ public final class ManagerViewModel: ObservableObject {
         try avdStore.savePersistedStore(mutableStore)
         store = mutableStore
         settings = newSettings
-        runtime = EngineRuntimeResolver.resolve(settings: settings)
-        let imgRoots = EngineRuntimeResolver.imageSearchRoots(settings: settings, managedImagesRoot: runtime.managedImagesRoot)
-        systemImages = avdStore.discoverSystemImages(in: imgRoots)
+        refreshEngineAndImages()
         showToast("全局设置已保存", style: .success)
     }
 
+    private func refreshEngineAndImages() {
+        runtime = EngineRuntimeResolver.resolve(settings: settings)
+        let imgRoots = EngineRuntimeResolver.imageSearchRoots(settings: settings, managedImagesRoot: runtime.managedImagesRoot)
+        systemImages = avdStore.discoverSystemImages(in: imgRoots).filter { !runtime.isBundled || $0.abi == "arm64-v8a" }
+    }
+
     // MARK: - Google Official System Image Center
+
+    public var imageDownloadRoot: String {
+        runtime.isBundled ? runtime.managedImagesRoot : EngineRuntimeResolver.preferredDownloadSDKRoot(
+            settings: settings, managedImagesRoot: runtime.managedImagesRoot
+        )
+    }
+
+    private static func imageKey(_ relative: String) -> String {
+        relative.split(separator: "/").filter { $0 != "." }.joined(separator: "/").lowercased()
+    }
 
     public func isImageInstalled(_ remote: RemoteSystemImage) -> Bool {
         systemImages.contains { $0.relativePath == remote.relativePath }
@@ -559,45 +579,52 @@ public final class ManagerViewModel: ObservableObject {
             showToast("当前有镜像正在下载，请稍候或先取消", style: .warning)
             return
         }
-        let destRoot = EngineRuntimeResolver.preferredDownloadSDKRoot(
-            settings: settings,
-            managedImagesRoot: runtime.managedImagesRoot
-        )
-        imageDownload = ImageDownloadProgress(
-            packagePath: image.packagePath,
-            stage: "准备下载 \(image.displayName)...",
-            fraction: 0.01,
-            downloadedBytes: 0,
-            totalBytes: image.sizeBytes
-        )
+        let key = Self.imageKey(image.relativePath)
+        if let user = instances.first(where: {
+            Self.imageKey($0.config.systemImageRelPath) == key && ($0.state.isRunning || $0.state.isBusy)
+        }) {
+            imageInstallError = "请先停止使用此镜像的实例（如 \(user.config.displayName)），再重新下载。"
+            return
+        }
+        installingImagePath = key
+        let destRoot = imageDownloadRoot
+        let ticket = UUID()
+        downloadID = ticket
+        imageInstallError = nil
+        imageDownload = ImageDownloadProgress(packagePath: image.packagePath, stage: "准备下载 \(image.displayName)...",
+                                              fraction: 0, downloadedBytes: 0, totalBytes: image.sizeBytes)
         imageDownloadTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                installingImagePath = nil
+                downloadID = nil
+                imageDownload = nil
+                imageDownloadTask = nil
+                cancellingDownload = false
+            }
             do {
-                _ = try await self.imageInstaller.install(image: image, intoSDKRoot: destRoot) { [weak self] progress in
+                _ = try await imageInstaller.install(image: image, intoSDKRoot: destRoot) { [weak self] progress in
                     Task { @MainActor [weak self] in
-                        self?.imageDownload = progress
+                        guard let self, self.downloadID == ticket, !self.cancellingDownload,
+                              let current = self.imageDownload, progress.fraction >= current.fraction else { return }
+                        self.imageDownload = progress
                     }
                 }
-                self.imageDownload = nil
-                self.imageDownloadTask = nil
-                self.reloadFromDisk()
-                self.showToast("镜像安装完成：\(image.displayName)", style: .success)
+                reloadFromDisk()
+                showToast("镜像安装完成：\(image.displayName)", style: .success)
             } catch is CancellationError {
-                self.imageDownload = nil
-                self.imageDownloadTask = nil
-                self.showToast("已取消镜像下载", style: .info)
+                showToast("已取消镜像下载", style: .info)
             } catch {
-                self.imageDownload = nil
-                self.imageDownloadTask = nil
-                self.showToast(error.localizedDescription, style: .error)
+                imageInstallError = "\(image.displayName) · \(error.localizedDescription)"
+                showToast(error.localizedDescription, style: .error)
             }
         }
     }
 
     public func cancelImageDownload() {
-        imageDownloadTask?.cancel()
-        imageDownloadTask = nil
-        imageDownload = nil
+        guard let imageDownloadTask else { return }
+        cancellingDownload = true
+        imageDownloadTask.cancel()
     }
 
     public func confirmDelete(_ instance: EmulatorInstance) {
@@ -647,11 +674,13 @@ public final class ManagerViewModel: ObservableObject {
 
         let panel = NSOpenPanel()
         panel.title = "选择要安装的 APK 文件"
+        panel.message = "将安装到 \(targets.count) 台实例。可选择一个完整 APK，或同时选择同一应用、同一版本的基础包和所需分包。"
+        panel.prompt = "安装"
         panel.allowedContentTypes = [.init(filenameExtension: "apk")!]
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url {
-            installAPK(url: url, targets: targets)
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            installAPK(urls: panel.urls, targets: targets)
         }
     }
 
@@ -659,6 +688,10 @@ public final class ManagerViewModel: ObservableObject {
         let apks = urls.filter { $0.pathExtension.lowercased() == "apk" }
         guard let firstAPK = apks.first else {
             showToast("请拖入 .apk 安装包文件", style: .warning)
+            return
+        }
+        guard apks.count == 1 else {
+            showToast("拖放仅支持单个 APK。请用「安装 APK」同时选择基础包和分包。", style: .warning)
             return
         }
         let targets: [EmulatorInstance]
@@ -672,22 +705,23 @@ public final class ManagerViewModel: ObservableObject {
             showToast("请先启动至少一台模拟器再拖入 APK", style: .warning)
             return
         }
-        installAPK(url: firstAPK, targets: targets)
+        installAPK(urls: [firstAPK], targets: targets)
     }
 
-    private func installAPK(url: URL, targets: [EmulatorInstance]) {
+    private func installAPK(urls: [URL], targets: [EmulatorInstance]) {
+        let fileName = urls.map(\.lastPathComponent).joined(separator: "、")
         isWorking = true
-        showToast("正在向 \(targets.count) 台模拟器安装 \(url.lastPathComponent)...", style: .info)
+        showToast("正在向 \(targets.count) 台模拟器安装 \(fileName)...", style: .info)
         let adbPath = runtime.adbPath
         Task {
-            let results = await toolbox.installAPK(apkURL: url, targets: targets, adbPath: adbPath)
+            let results = await toolbox.installAPK(apkURLs: urls, targets: targets, adbPath: adbPath)
             isWorking = false
             let okCount = results.filter(\.success).count
-            if results.count == 1, let first = results.first {
-                showToast("\(first.displayName)：\(first.message)", style: first.success ? .success : .error)
+            if results.count == 1, let first = results.first, first.success {
+                showToast("\(first.displayName)：\(first.message)", style: .success)
             } else {
                 showToast("APK 安装完成：\(okCount)/\(results.count) 台成功", style: okCount == results.count ? .success : .warning)
-                activeSheet = .apkResults(fileName: url.lastPathComponent, results: results)
+                activeSheet = .apkResults(fileName: fileName, results: results)
             }
         }
     }

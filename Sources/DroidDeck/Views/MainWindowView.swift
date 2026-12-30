@@ -843,7 +843,7 @@ private struct InstanceCardRow: View {
                         Image(systemName: "lock.trianglebadge.exclamationmark")
                             .font(.system(size: 11.5))
                             .foregroundStyle(DeckTheme.amber)
-                            .help("存在残留锁文件，启动时会自动清理")
+                            .help("检测到锁文件，启动时由模拟器检查占用情况")
                     }
                 }
 

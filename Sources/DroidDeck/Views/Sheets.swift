@@ -142,7 +142,7 @@ public struct CreateOrCloneSheet: View {
                     submit()
                 }
                 .buttonStyle(DeckPrimaryButtonStyle())
-                .disabled(isSubmitting || (mode == .clone && selectedSource == nil))
+                .disabled(isSubmitting || (mode == .clone ? selectedSource == nil : vm.systemImages.isEmpty))
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 18)
@@ -198,7 +198,7 @@ public struct CreateOrCloneSheet: View {
                     Image(systemName: "arrow.down.circle.fill")
                         .foregroundStyle(DeckTheme.amber)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("尚未安装本地 Android 系统镜像")
+                        Text("未找到可用的 Android 系统镜像")
                             .font(.system(size: 12, weight: .semibold))
                         Text("可一键从 Google 官方源下载 Android 7.1.1（约 294 MB）")
                             .font(.caption)
@@ -650,7 +650,7 @@ public struct GlobalSettingsSheet: View {
                         Spacer()
                         DeckBadge(vm.runtime.kind.rawValue, tint: vm.runtime.isBundled ? DeckTheme.accent : .secondary)
                     }
-                    Text("已发现 \(vm.systemImages.count) 个本地系统镜像 · 默认下载目录：\(vm.runtime.managedImagesRoot)")
+                    Text("已发现 \(vm.systemImages.count) 个本地系统镜像 · 默认下载目录：\(vm.imageDownloadRoot)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
@@ -660,7 +660,7 @@ public struct GlobalSettingsSheet: View {
                     TextField("外部 Android SDK 路径（可选回退）", text: $draft.sdkRoot)
                     TextField("默认 Root Ramdisk 镜像", text: $draft.defaultRamdiskPath)
                     TextField("新建默认自启 App 包名", text: $draft.defaultAutoLaunchPackage)
-                    Toggle("启用原生播放窗口（发布开关）", isOn: $draft.nativePlayerEnabled)
+                    Toggle("启用原生播放窗口（内置引擎前台启动需要）", isOn: $draft.nativePlayerEnabled)
                 }
 
                 Section("运行环境检查") {
@@ -668,7 +668,7 @@ public struct GlobalSettingsSheet: View {
                           systemImage: sdkReport.isReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .foregroundStyle(sdkReport.isReady ? DeckTheme.accent : DeckTheme.amber)
                     if sdkReport.issues.isEmpty {
-                        Text("启动模拟器前会再次核验当前实例的系统镜像和 Root Ramdisk。")
+                        Text("启动和重启前会检查镜像、Root Ramdisk 和实例所在磁盘的可用空间（至少 5 GB）。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -753,7 +753,7 @@ public struct APKResultsSheet: View {
         VStack(spacing: 0) {
             SheetHeader(
                 icon: "shippingbox.fill",
-                title: "APK 批量安装结果",
+                title: "APK 安装结果",
                 subtitle: fileName
             )
 
@@ -766,7 +766,13 @@ public struct APKResultsSheet: View {
                         .foregroundStyle(item.success ? DeckTheme.accent : DeckTheme.danger)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.displayName).font(.system(size: 13, weight: .semibold))
-                        Text(item.message).font(.caption).foregroundStyle(.secondary)
+                        Text(item.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        if let details = item.details {
+                            DisclosureGroup("ADB 原始输出") {
+                                Text(details).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            }
+                            .font(.caption)
+                        }
                     }
                 }
                 .padding(.vertical, 3)
@@ -833,7 +839,7 @@ public struct ImageCenterSheet: View {
                              ? "内置模拟器引擎与 ADB 已就绪，仅需下载 Android 系统镜像即可开箱使用"
                              : "当前使用外部 SDK 引擎（打包安装后将自动启用内置引擎）")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("本机已安装 \(vm.systemImages.count) 个镜像 · 下载将保存至 \(EngineRuntimeResolver.preferredDownloadSDKRoot(settings: vm.settings, managedImagesRoot: vm.runtime.managedImagesRoot))")
+                        Text("本机已安装 \(vm.systemImages.count) 个镜像 · 下载将保存至 \(vm.imageDownloadRoot)")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -850,11 +856,21 @@ public struct ImageCenterSheet: View {
                         .stroke(DeckTheme.border(scheme), lineWidth: 1)
                 )
 
+                if let error = vm.imageInstallError {
+                    HStack {
+                        ScrollView {
+                            Text(error).font(.caption).foregroundStyle(DeckTheme.danger).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 58)
+                        Button("关闭提示") { vm.imageInstallError = nil }
+                    }
+                }
                 // Active download progress banner
                 if let progress = vm.imageDownload {
                     VStack(alignment: .leading, spacing: 7) {
                         HStack {
-                            Text(progress.stage)
+                            Text(vm.cancellingDownload ? "正在取消，等待清理临时文件…" : progress.stage)
                                 .font(.system(size: 12, weight: .semibold))
                             Spacer()
                             Text("\(Int((progress.fraction * 100).rounded()))%")
@@ -863,6 +879,7 @@ public struct ImageCenterSheet: View {
                             Button("取消") {
                                 vm.cancelImageDownload()
                             }
+                            .disabled(vm.cancellingDownload)
                             .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
                         }
                         ProgressView(value: progress.fraction, total: 1.0)

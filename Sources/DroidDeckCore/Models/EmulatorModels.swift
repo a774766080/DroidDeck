@@ -468,10 +468,13 @@ public struct APKInstallResult: Identifiable, Sendable {
     public let success: Bool
     public let message: String
 
-    public init(avdId: String, displayName: String, success: Bool, message: String) {
+    public let details: String?
+
+    public init(avdId: String, displayName: String, success: Bool, message: String, details: String? = nil) {
         self.avdId = avdId
         self.displayName = displayName
         self.success = success
         self.message = message
+        self.details = details
     }
 }

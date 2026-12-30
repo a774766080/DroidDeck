@@ -1,8 +1,8 @@
 # DroidDeck release audit
 
-- App: /Applications/DroidDeck.app
+- App: dist/DroidDeck.app
 - Version: 1.0.0
-- UTC: 2026-12-30T01:12:02Z
+- UTC: 2026-12-30T02:25:07Z
 
 | Check | Result |
 | --- | --- |
@@ -10,7 +10,8 @@
 | Info.plist identity | PASS |
 | native executable | PASS |
 | code signature | PASS |
-| SDK is not bundled | PASS |
+| no full SDK or system images | PASS |
+| trimmed Runtime, QEMU and ADB signatures, hypervisor entitlement | PASS |
 | bundle payload is not world-writable | PASS |
 
 Result: **PASS**

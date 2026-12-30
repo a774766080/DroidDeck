@@ -94,7 +94,7 @@ public enum EngineRuntimeResolver {
     ) -> [String] {
         var roots: [String] = []
         let candidates = [managedImagesRoot, settings.sdkRoot]
-        for path in candidates {
+        for path in candidates where path.hasPrefix("/") {
             let normalized = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
             if !normalized.isEmpty, !roots.contains(normalized) {
                 roots.append(normalized)
@@ -128,8 +128,8 @@ public enum EngineRuntimeResolver {
         managedImagesRoot: String = defaultManagedSDKRoot(),
         fileManager: FileManager = .default
     ) -> String {
-        // When running with bundled engine, store downloaded images in DroidDeck's own Application Support/SDK
-        // unless user already has a writable ~/Library/Android/sdk/system-images.
+        // An external engine may install into its existing writable image library.
+        guard settings.sdkRoot.hasPrefix("/") else { return managedImagesRoot }
         let externalSysImgs = URL(fileURLWithPath: settings.sdkRoot)
             .appendingPathComponent("system-images", isDirectory: true)
         if fileManager.fileExists(atPath: externalSysImgs.path),

@@ -6,12 +6,14 @@
 
 ---
 
+[同类项目对比、论坛需求与优化验收报告](docs/PRODUCT_REVIEW.md) · [兼容性与探针](docs/compatibility.md) · [本地打包审计](docs/release-audit.md)
+
 ## 核心特性
 
 ### 1. 商业级「开箱即用」运行时架构
 - **内置精简引擎 + ADB**：通过 `scripts/prepare-runtime.sh` 与 `scripts/build-app.sh` 将精简版 Google Android Emulator（arm64 headless，移除 Qt 与无关架构体积减半至 ~598 MB）及 `adb` 直接打包进 `DroidDeck.app/Contents/Resources/Runtime/`，完整保留 Google 官方签名与 `com.apple.security.hypervisor` 硬件加速权限。
 - **引擎抽象层**：`EngineRuntimeResolver` 优先使用内置引擎、无内置时自动回退外部 Android SDK，并为后续替换为**自研安卓引擎**预留清晰边界。
-- **本地优先 + Google 官方镜像中心**：自动复用本机已有系统镜像（`~/Library/Android/sdk/system-images/` 或 `~/Library/Application Support/DroidDeck/SDK/system-images/`）；缺失时在应用内打开 **「系统镜像管理」** 一键从 Google 官方仓库拉取（支持 Android 7.1.1 推荐镜像 294 MB 及 Android 9/11/13/14），内置进度条、SHA-1 校验与原生解压。
+- **本地优先 + Google 官方镜像中心**：自动复用本机已有系统镜像（`~/Library/Android/sdk/system-images/` 或 `~/Library/Application Support/DroidDeck/SDK/system-images/`）；缺失时在应用内打开 **「系统镜像管理」** 一键从 Google 官方仓库拉取（支持 Android 7.1.1 推荐镜像 294 MB 及 Android 9/11/13/14），内置进度条、长度与 SHA-1 校验、原生解压和同卷目录交换。内置引擎把新下载写入 DroidDeck 托管目录，原有外部镜像仍可复用。
 
 ### 2. 自绘原生播放窗口与右侧工具栏
 - 零第三方依赖自研 Swift HTTP/2（`h2c`）+ HPACK + Protobuf 客户端直连本机鉴权 gRPC 端点，支持 MMAP 共享内存零拷贝帧传输。
@@ -23,7 +25,7 @@
 - **新建与 APFS 秒级克隆**：不依赖 `avdmanager`，直接创建标准 AVD；利用 macOS APFS 写时复制（`cp -c`）秒级克隆现有设备，自动剔除锁文件与运行期缓存。
 - **多开手势同步**：勾选至少两台已连接的原生播放窗口并选定主控，主控窗口的左键点击与拖动按分辨率比例实时广播到所有勾选副窗口，修改勾选或失焦自动安全释放触点。
 - **可视化键鼠映射编辑器**：按模拟器与前台 Android 应用隔离保存配置，预览画布支持实时拖拽发光键位标点、WASD 虚拟摇杆半径圈与 0–15 Hz 连点速率设置。
-- **实用工具箱**：拖放 `.apk` 到窗口或单设备卡片即可并发安装、一键宫格排列、打开 ADB 终端、实时日志查看器、生成独立桌面/应用启动图标（`droiddeck://` URL Scheme）。
+- **实用工具箱**：单个 `.apk` 可拖放安装，基础包和分包可在「安装 APK」文件选择器中一并选取，支持多台并发安装、一键宫格排列、打开 ADB 终端、实时日志查看器、生成独立桌面/应用启动图标（`droiddeck://` URL Scheme）。
 
 ---
 
@@ -77,7 +79,7 @@ DroidDeck/
 │           ├── Sheets.swift                      # 新建/克隆、镜像中心、参数设置、日志等弹窗
 │           └── MenuBarView.swift                 # 顶部菜单栏快捷面板
 └── Tests/
-    └── DroidDeckTests/                           # 57 项 Swift Testing 单元测试（11 个套件）
+    └── DroidDeckTests/                           # Swift Testing 常规测试与单开、双开联调探针
 ```
 
 ---
@@ -95,7 +97,7 @@ DroidDeck/
 # 1. 从本机 Android SDK 裁剪准备内置引擎到 ./Runtime/（仅需一次）
 make runtime
 
-# 2. 运行全部单元测试（57 项）
+# 2. 运行常规测试（联调探针需要单独启用）
 make test
 
 # 3. Release 编译、生成应用图标、嵌入内置引擎并安装到 /Applications/DroidDeck.app
@@ -104,3 +106,11 @@ make install
 # 4. 启动应用
 make run
 ```
+
+
+## 安装、启动与验证
+
+- 启动和重启时检查实例所在磁盘，已知可用空间少于 5 GB 时给出提示。内置版只提供 ARM64 无窗口引擎，前台使用时需要在全局和实例设置中开启原生播放窗口。
+- 「批量安装 APK」以勾选的运行中实例为目标，未勾选时以所有运行中实例为目标。只给一台安装时请使用该实例的菜单。多选文件用于同一应用、同一版本的基础包和所需分包。安装失败后可查看和复制原始输出。
+- 使用 `make package` 在 `dist/` 本地打包。运行 `scripts/release-audit --app dist/DroidDeck.app` 检查本地包。两者均不会替换「应用程序」里的版本。
+- `make probe-static` 在未指定 SDK 且默认外部引擎不可用时回退到项目 Runtime。使用 `scripts/probe-emulator --bundled --live --swift` 和 `scripts/probe-emulator --bundled --live --dual` 分别启动临时实例，前提见[兼容性记录](docs/compatibility.md)。

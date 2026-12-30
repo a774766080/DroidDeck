@@ -129,6 +129,13 @@ struct DualPlayerProbe {
         try #require(await shell(0, "pm", "path", package).hasPrefix("package:/data/"))
         try #require(await shell(1, "pm", "list", "packages", package).isEmpty)
         print("APK target isolation PASS")
+        let split = work.appendingPathComponent("split.apk")
+        let multiple = await ToolboxService().installAPK(apkURLs: [apk, split], targets: [active[0]], adbPath: config.adbPath)
+        try #require(multiple.first?.success == true, Comment(rawValue: multiple.first?.details ?? multiple.first?.message ?? "missing result"))
+        let paths = await shell(0, "pm", "path", package)
+        try #require(paths.contains("base.apk") && paths.contains("split_config.test.apk"))
+        try #require(await shell(1, "pm", "list", "packages", package).isEmpty)
+        print("Split APK target isolation PASS")
         var mismatch = active[1]
         mismatch.process = active[0].process
         let refusal = await ToolboxService().installAPK(apkURL: work.appendingPathComponent("missing.apk"),

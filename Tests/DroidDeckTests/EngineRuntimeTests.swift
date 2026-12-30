@@ -64,12 +64,12 @@ struct EngineRuntimeAndInstallerTests {
           <remotePackage path="system-images;android-33;default;arm64-v8a">
             <type-details><api-level>33</api-level><tag><id>default</id></tag><abi>arm64-v8a</abi></type-details>
             <revision><major>9</major></revision>
-            <archives><archive><complete><size>1200000000</size><checksum>abcdef123456</checksum><url>arm64-v8a-33_r09.zip</url></complete></archive></archives>
+            <archives><archive><complete><size>1200000000</size><checksum>abcdef123456abcdef123456abcdef123456abcd</checksum><url>arm64-v8a-33_r09.zip</url></complete></archive></archives>
           </remotePackage>
           <remotePackage path="system-images;android-25;default;arm64-v8a">
             <type-details><api-level>25</api-level><tag><id>default</id></tag><abi>arm64-v8a</abi></type-details>
             <revision><major>2</major></revision>
-            <archives><archive><complete><size>308387840</size><checksum>b39d35962332</checksum><url>arm64-v8a-25_r02.zip</url></complete></archive></archives>
+            <archives><archive><complete><size>308387840</size><checksum>b39d359623323a1b4906c071dec396040016ea73</checksum><url>arm64-v8a-25_r02.zip</url></complete></archive></archives>
           </remotePackage>
           <remotePackage path="system-images;android-25;default;x86">
             <type-details><api-level>25</api-level><tag><id>default</id></tag><abi>x86</abi></type-details>

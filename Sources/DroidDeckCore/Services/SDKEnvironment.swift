@@ -67,7 +67,7 @@ public enum SDKEnvironmentChecker {
         if let instance {
             let candidateRoots: [String] = resolved.isBundled
                 ? EngineRuntimeResolver.imageSearchRoots(settings: settings, managedImagesRoot: resolved.managedImagesRoot)
-                : [effectiveSDKRoot]
+                : [effectiveSDKRoot, resolved.managedImagesRoot]
 
             var foundValidDir = false
             var foundReadableImg = false

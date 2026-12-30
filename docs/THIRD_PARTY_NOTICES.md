@@ -1,24 +1,28 @@
-# Third-party and redistribution notice
+# Third-party components in local builds
 
 ## DroidDeck application bundle
 
-The application bundle built by `scripts/build-app.sh` contains the DroidDeck
-executable and its generated icon. It does not bundle an Android SDK, Android
-Emulator binary, ADB, system image, or Root Ramdisk.
+DroidDeck uses Apple frameworks including AppKit, CoreGraphics, CryptoKit,
+Foundation, SwiftUI and Network. The repository excludes the Runtime binaries.
 
-The executable uses Apple system frameworks supplied by macOS, including
-AppKit, CoreGraphics, Foundation, SwiftUI, and Network.
+When a prepared Runtime is available, `scripts/build-app.sh` copies the trimmed
+Google Android Emulator for arm64 (headless QEMU, helpers, libraries, resources
+and notices) and ADB into `Contents/Resources/Runtime`. The build can also
+prepare this Runtime from a locally installed SDK. Without those components,
+the app uses an external Android SDK. The build does not include Android system
+images or a custom ramdisk.
 
 ## Android SDK components
 
-The Android SDK, emulator, platform-tools, and system images are discovered
-from the user's local SDK installation. They remain subject to the Android SDK
-license terms and are not redistributed by this project. The installed SDK
-path and component versions are recorded by the compatibility probe when a
-release is validated.
+See the notices in the source SDK and the emulator's bundled `NOTICE.txt`.
+System images are discovered locally or downloaded separately from Google's
+repository. Review the applicable component terms before distributing a build.
+The local audit checks packaging and signatures only.
 
 ## Release verification
 
-Run `make audit-app` after building. The audit rejects an app bundle that
-contains SDK directories or world-writable payload files and verifies the
-bundle identifier, executable architecture, and code signature.
+Use `scripts/release-audit --app dist/DroidDeck.app` for a local package or
+`make audit-app` for the installed app. The audit checks the bundle identity,
+architecture, signature and file permissions. It flags common SDK directories
+outside the expected layout and system images. When Runtime is present it also
+checks required binaries, QEMU and ADB signatures and the hypervisor entitlement.
