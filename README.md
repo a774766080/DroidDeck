@@ -113,4 +113,5 @@ make run
 - 启动和重启时检查实例所在磁盘，已知可用空间少于 5 GB 时给出提示。内置版只提供 ARM64 无窗口引擎，前台使用时需要在全局和实例设置中开启原生播放窗口。
 - 「批量安装 APK」以勾选的运行中实例为目标，未勾选时以所有运行中实例为目标。只给一台安装时请使用该实例的菜单。多选文件用于同一应用、同一版本的基础包和所需分包。安装失败后可查看和复制原始输出。
 - 使用 `make package` 在 `dist/` 本地打包。运行 `scripts/release-audit --app dist/DroidDeck.app` 检查本地包。两者均不会替换「应用程序」里的版本。
+- 安装包会将 `.apk` 注册为 DroidDeck 的默认打开类型。Finder 双击 APK 或选择“打开方式 → DroidDeck”时，会安装到当前选中的运行中实例，未选中时安装到全部运行中实例。
 - `make probe-static` 在未指定 SDK 且默认外部引擎不可用时回退到项目 Runtime。使用 `scripts/probe-emulator --bundled --live --swift` 和 `scripts/probe-emulator --bundled --live --dual` 分别启动临时实例，前提见[兼容性记录](docs/compatibility.md)。

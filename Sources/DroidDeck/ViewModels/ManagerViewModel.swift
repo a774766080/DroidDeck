@@ -708,6 +708,26 @@ public final class ManagerViewModel: ObservableObject {
         installAPK(urls: [firstAPK], targets: targets)
     }
 
+    /// Handles Finder or Launch Services opening an APK with DroidDeck.
+    public func handleOpenedFiles(_ urls: [URL]) {
+        let apks = urls.filter { $0.pathExtension.caseInsensitiveCompare("apk") == .orderedSame }
+        guard let firstAPK = apks.first else {
+            showToast("只能用 DroidDeck 打开 .apk 安装包", style: .warning)
+            return
+        }
+        if apks.count > 1 {
+            showToast("一次打开了多个 APK，请使用「批量安装 APK」选择基础包和分包。", style: .warning)
+            return
+        }
+        let selectedRunning = selectedInstances.filter { $0.state.isRunning }
+        let targets = selectedIds.isEmpty ? instances.filter { $0.state.isRunning } : selectedRunning
+        guard !targets.isEmpty else {
+            showToast("APK 已打开，但没有正在运行的模拟器可安装。请先启动实例。", style: .warning)
+            return
+        }
+        installAPK(urls: [firstAPK], targets: targets)
+    }
+
     private func installAPK(urls: [URL], targets: [EmulatorInstance]) {
         let fileName = urls.map(\.lastPathComponent).joined(separator: "、")
         isWorking = true

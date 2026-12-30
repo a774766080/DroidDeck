@@ -8,9 +8,26 @@ public typealias LocalState<Value> = SwiftUI.State<Value>
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onReopenMainWindow: (() -> Void)?
+    var onOpenFiles: (([URL]) -> Void)?
+    private var pendingOpenFiles: [URL] = []
+
+    func takePendingOpenFiles() -> [URL] {
+        defer { pendingOpenFiles.removeAll() }
+        return pendingOpenFiles
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let apkFiles = urls.filter { $0.pathExtension.caseInsensitiveCompare("apk") == .orderedSame }
+        guard !apkFiles.isEmpty else { return }
+        if let onOpenFiles {
+            onOpenFiles(apkFiles)
+        } else {
+            pendingOpenFiles.append(contentsOf: apkFiles)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -59,6 +76,13 @@ struct DroidDeckApp: App {
                     appDelegate.onReopenMainWindow = { [openWindow] in
                         openWindow(id: "main")
                         NSApp.activate(ignoringOtherApps: true)
+                    }
+                    appDelegate.onOpenFiles = { [weak vm = vm] urls in
+                        vm?.handleOpenedFiles(urls)
+                    }
+                    let pending = appDelegate.takePendingOpenFiles()
+                    if !pending.isEmpty {
+                        vm.handleOpenedFiles(pending)
                     }
                 }
         }

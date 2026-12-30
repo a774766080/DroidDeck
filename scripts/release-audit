@@ -48,6 +48,10 @@ valid_executable() {
   [[ -x "$bin" ]] && file "$bin" | grep -Eq 'Mach-O.*(arm64|universal|x86_64)'
 }
 valid_signature() { codesign --verify --deep --strict "$app" >/dev/null 2>&1; }
+apk_document_association() {
+  /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0' "$app/Contents/Info.plist" 2>/dev/null | grep -Eiq '^apk$' &&
+  /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeRole' "$app/Contents/Info.plist" 2>/dev/null | grep -Eiq '^(Editor|Viewer)$'
+}
 runtime="$app/Contents/Resources/Runtime"
 no_full_sdk() {
   local entry
@@ -81,6 +85,7 @@ check "bundle structure" bundle_ok
 check "Info.plist identity" valid_plist
 check "native executable" valid_executable
 check "code signature" valid_signature
+check "APK document association" apk_document_association
 check "no full SDK or system images" no_full_sdk
 if [[ -e "$runtime" || -L "$runtime" ]]; then
   check "trimmed Runtime, QEMU and ADB signatures, hypervisor entitlement" valid_runtime

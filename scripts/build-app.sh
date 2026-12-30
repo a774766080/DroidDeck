@@ -344,6 +344,15 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
         <key>CFBundleURLName</key><string>com.droiddeck.open</string>
         <key>CFBundleURLSchemes</key><array><string>droiddeck</string></array>
     </dict></array>
+    <key>CFBundleDocumentTypes</key>
+    <array><dict>
+        <key>CFBundleTypeName</key><string>Android APK package</string>
+        <key>CFBundleTypeRole</key><string>Editor</string>
+        <key>LSHandlerRank</key><string>Owner</string>
+        <key>LSItemContentTypes</key><array><string>com.android.apk</string></array>
+        <key>CFBundleTypeExtensions</key><array><string>apk</string></array>
+        <key>CFBundleTypeMIMETypes</key><array><string>application/vnd.android.package-archive</string></array>
+    </dict></array>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
