@@ -349,9 +349,22 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
         <key>CFBundleTypeName</key><string>Android APK package</string>
         <key>CFBundleTypeRole</key><string>Editor</string>
         <key>LSHandlerRank</key><string>Owner</string>
-        <key>LSItemContentTypes</key><array><string>com.android.apk</string></array>
+        <key>LSItemContentTypes</key><array>
+            <string>public.archive.apk</string>
+            <string>com.android.apk</string>
+        </array>
         <key>CFBundleTypeExtensions</key><array><string>apk</string></array>
         <key>CFBundleTypeMIMETypes</key><array><string>application/vnd.android.package-archive</string></array>
+    </dict></array>
+    <key>UTImportedTypeDeclarations</key>
+    <array><dict>
+        <key>UTTypeIdentifier</key><string>com.android.apk</string>
+        <key>UTTypeDescription</key><string>Android APK package</string>
+        <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+        <key>UTTypeTagSpecification</key><dict>
+            <key>public.filename-extension</key><string>apk</string>
+            <key>public.mime-type</key><string>application/vnd.android.package-archive</string>
+        </dict>
     </dict></array>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
