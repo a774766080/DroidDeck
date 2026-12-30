@@ -4,8 +4,8 @@
 
 ```zsh
 make probe-static
-scripts/probe-emulator --live --avd <your-avd-id>
-scripts/probe-emulator --live --avd <your-avd-id> --auth token
+scripts/probe-emulator --live --avd example_avd
+scripts/probe-emulator --live --avd example_avd --auth token
 ```
 
 静态检查只需本机 Android SDK。联调需要 Python 3 和 uv，首次执行由 uv 准备 grpcio 和 grpcio-tools 1.78.0，使用本机 SDK 的 proto 临时生成客户端。Swift 工程无新增包依赖。

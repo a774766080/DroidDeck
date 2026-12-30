@@ -139,6 +139,29 @@ public enum EngineRuntimeResolver {
         return managedImagesRoot
     }
 
+    /// Ensures Google's `emulator` recognizes `sdkRoot` as a valid ANDROID_SDK_ROOT
+    /// (requires `platforms/` and `platform-tools/` alongside `system-images/`).
+    public static func ensureValidSDKRootLayout(
+        sdkRoot: String,
+        runtime: ResolvedEngineRuntime,
+        fileManager: FileManager = .default
+    ) {
+        let rootURL = URL(fileURLWithPath: sdkRoot, isDirectory: true)
+        let platformsURL = rootURL.appendingPathComponent("platforms", isDirectory: true)
+        try? fileManager.createDirectory(at: platformsURL, withIntermediateDirectories: true)
+
+        let platformToolsURL = rootURL.appendingPathComponent("platform-tools", isDirectory: true)
+        let runtimePTDir = URL(fileURLWithPath: runtime.adbPath).deletingLastPathComponent()
+        if !fileManager.fileExists(atPath: platformToolsURL.path) {
+            // Symlink to bundled platform-tools when possible; otherwise create empty dir.
+            if runtimePTDir.standardizedFileURL.path != platformToolsURL.standardizedFileURL.path {
+                try? fileManager.createSymbolicLink(at: platformToolsURL, withDestinationURL: runtimePTDir)
+            } else {
+                try? fileManager.createDirectory(at: platformToolsURL, withIntermediateDirectories: true)
+            }
+        }
+    }
+
     static func safeSystemImageDirectory(_ relative: String, in root: URL) -> URL? {
         guard !relative.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !relative.hasPrefix("/"),

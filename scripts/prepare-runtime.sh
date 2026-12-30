@@ -35,8 +35,8 @@ copy_item() {
   /bin/cp -c -pR "$src" "$dst" 2>/dev/null || /bin/cp -pR "$src" "$dst"
 }
 
-# 1. Core emulator launcher & helpers (skip unused tools/headers)
-for item in emulator emulator-check qemu-img crashpad_handler lib resources NOTICE.txt source.properties package.xml; do
+# 1. Core emulator launcher & helpers (include bin64 for e2fsck/resize2fs; skip unused tools/headers)
+for item in emulator emulator-check qemu-img crashpad_handler bin64 lib resources NOTICE.txt source.properties package.xml; do
   if [[ -e "${EMU_SRC}/${item}" ]]; then
     copy_item "${EMU_SRC}/${item}" "${TMP_DIR}/emulator/${item}"
   fi

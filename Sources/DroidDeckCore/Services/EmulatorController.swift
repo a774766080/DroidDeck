@@ -116,6 +116,7 @@ public final class EmulatorController: Sendable {
         let emuPath = environment.emulatorPath
         let adbPath = environment.adbPath
         let imageSDKRoot = environment.sdkRoot
+        EngineRuntimeResolver.ensureValidSDKRootLayout(sdkRoot: imageSDKRoot, runtime: runtime)
 
         let nativePlayer = Self.usesNativeWindow(instance, enabled: settings.nativePlayerEnabled)
         if nativePlayer { try Self.validateNativeArguments(instance.profile.extraArgs) }

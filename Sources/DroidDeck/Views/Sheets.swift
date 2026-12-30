@@ -72,7 +72,7 @@ public struct CreateOrCloneSheet: View {
     @LocalState private var lcdHeight: Int = 1280
     @LocalState private var lcdDensity: Int = 320
     @LocalState private var useCustomRamdisk: Bool = true
-    @LocalState private var autoLaunchPackage: String = "com.nx.nxprojit"
+    @LocalState private var autoLaunchPackage: String = ""
     @LocalState private var errorText: String?
     @LocalState private var isSubmitting: Bool = false
 
@@ -271,7 +271,8 @@ public struct CreateOrCloneSheet: View {
         }
 
         Section("常用定制") {
-            Toggle("挂载默认 Root 镜像 (\(URL(fileURLWithPath: vm.settings.defaultRamdiskPath).lastPathComponent))", isOn: $useCustomRamdisk)
+            Toggle("挂载默认 Root 镜像", isOn: $useCustomRamdisk)
+                .disabled(vm.settings.defaultRamdiskPath.isEmpty)
             TextField("启动后自启 App 包名（留空不自启）", text: $autoLaunchPackage)
         }
     }

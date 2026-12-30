@@ -70,7 +70,7 @@ public final class ToolboxService: Sendable {
 
     // MARK: - Logs
 
-    public func resolveLogFileURL(for instance: EmulatorInstance, settings: GlobalSettings) -> URL {
+    public func resolveLogFileURL(for instance: EmulatorInstance, settings _: GlobalSettings) -> URL {
         let managed = EmulatorController.logFileURL(for: instance.config.avdId)
         return managed
     }

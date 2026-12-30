@@ -102,7 +102,7 @@ public struct InstanceProfile: Codable, Equatable, Sendable {
         preferredPort: Int,
         useCustomRamdisk: Bool = false,
         customRamdiskPath: String = "",
-        autoLaunchPackage: String = "com.nx.nxprojit",
+        autoLaunchPackage: String = "",
         useNativeWindow: Bool? = nil,
         defaultHeadless: Bool = false,
         noAudio: Bool = true,
@@ -377,7 +377,7 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
         return GlobalSettings(
             sdkRoot: sdk,
             defaultRamdiskPath: "",
-            defaultAutoLaunchPackage: "com.nx.nxprojit",
+            defaultAutoLaunchPackage: "",
             batchLaunchIntervalSeconds: 5,
             gridColumns: 3,
             gridWindowWidth: 360,
