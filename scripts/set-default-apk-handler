@@ -1,0 +1,42 @@
+#!/usr/bin/env swift
+
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+
+guard CommandLine.arguments.count == 2 else {
+    fputs("usage: set-default-apk-handler /Applications/DroidDeck.app\n", stderr)
+    exit(2)
+}
+
+let appURL = URL(fileURLWithPath: CommandLine.arguments[1])
+guard FileManager.default.fileExists(atPath: appURL.path) else {
+    fputs("app bundle does not exist: \(appURL.path)\n", stderr)
+    exit(1)
+}
+
+let identifiers = ["public.archive.apk", "com.android.apk"]
+var failures = 0
+
+for identifier in identifiers {
+    guard let contentType = UTType(identifier: identifier, allowUndeclared: true) else {
+        fputs("unable to resolve UTI: \(identifier)\n", stderr)
+        failures += 1
+        continue
+    }
+
+    let semaphore = DispatchSemaphore(value: 0)
+    NSWorkspace.shared.setDefaultApplication(at: appURL, toOpen: contentType) { error in
+        if let error {
+            fputs("failed to set \(identifier): \(error.localizedDescription)\n", stderr)
+            failures += 1
+        }
+        semaphore.signal()
+    }
+    if semaphore.wait(timeout: .now() + 3) == .timedOut {
+        fputs("timed out setting \(identifier)\n", stderr)
+        failures += 1
+    }
+}
+
+exit(failures == 0 ? 0 : 1)

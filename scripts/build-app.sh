@@ -2,6 +2,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$PROJECT_DIR/scripts"
 APP_NAME="DroidDeck"
 APP_BUNDLE="/Applications/${APP_NAME}.app"
 LOCAL_ONLY=0
@@ -418,5 +419,8 @@ if (( LOCAL_ONLY )); then
   exit 0
 fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_BUNDLE" >/dev/null 2>&1 || true
+if [[ -x "$SCRIPT_DIR/set-default-apk-handler" ]]; then
+  "$SCRIPT_DIR/set-default-apk-handler" "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
 
 echo "✓ Installed: ${APP_BUNDLE}"
