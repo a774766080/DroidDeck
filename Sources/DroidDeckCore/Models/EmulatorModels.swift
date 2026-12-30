@@ -86,6 +86,8 @@ public struct InstanceProfile: Codable, Equatable, Sendable {
     public var useCustomRamdisk: Bool
     public var customRamdiskPath: String
     public var autoLaunchPackage: String
+    /// Legacy per-instance display switch. Retained for profiles.json decoding.
+    public var useNativeWindow: Bool?
     public var defaultHeadless: Bool
     public var noAudio: Bool
     public var noBootAnim: Bool
@@ -98,9 +100,10 @@ public struct InstanceProfile: Codable, Equatable, Sendable {
     public init(
         avdId: String,
         preferredPort: Int,
-        useCustomRamdisk: Bool = true,
+        useCustomRamdisk: Bool = false,
         customRamdiskPath: String = "",
         autoLaunchPackage: String = "com.nx.nxprojit",
+        useNativeWindow: Bool? = nil,
         defaultHeadless: Bool = false,
         noAudio: Bool = true,
         noBootAnim: Bool = true,
@@ -115,6 +118,7 @@ public struct InstanceProfile: Codable, Equatable, Sendable {
         self.useCustomRamdisk = useCustomRamdisk
         self.customRamdiskPath = customRamdiskPath
         self.autoLaunchPackage = autoLaunchPackage
+        self.useNativeWindow = useNativeWindow
         self.defaultHeadless = defaultHeadless
         self.noAudio = noAudio
         self.noBootAnim = noBootAnim
@@ -135,6 +139,23 @@ public struct RunningProcessInfo: Equatable, Sendable {
     public let rssMB: Int
     public let cpuPercent: Double
     public let commandLine: String
+    public let started: UInt64?
+
+    public static func startTime(_ pid: Int32) -> UInt64? {
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+    }
+
+    public var grpcPort: Int? {
+        let args = commandLine.split(whereSeparator: \.isWhitespace)
+        guard isHeadless, port > 0, args.contains("-grpc-use-token"),
+              args.filter({ $0 == "-grpc" }).count == 1, let index = args.firstIndex(of: "-grpc"),
+              index + 1 < args.count, let value = UInt16(args[index + 1]), value > 0 else { return nil }
+        return Int(value)
+    }
 
     public init(
         pid: Int32,
@@ -154,6 +175,7 @@ public struct RunningProcessInfo: Equatable, Sendable {
         self.rssMB = rssMB
         self.cpuPercent = cpuPercent
         self.commandLine = commandLine
+        self.started = Self.startTime(pid)
     }
 }
 
@@ -193,6 +215,15 @@ public enum InstanceRuntimeState: Equatable, Sendable {
         }
     }
 
+    public var bootCompleted: Bool {
+        switch self {
+        case .runningGUI(_, _, _, let ready, _, _), .runningHeadless(_, _, _, let ready, _, _):
+            return ready
+        default:
+            return false
+        }
+    }
+
     public var activePort: Int? {
         switch self {
         case .stopped:
@@ -200,9 +231,9 @@ public enum InstanceRuntimeState: Equatable, Sendable {
         case .starting(let port, _):
             return port
         case .runningGUI(_, let port, _, _, _, _):
-            return port
+            return port > 0 ? port : nil
         case .runningHeadless(_, let port, _, _, _, _):
-            return port
+            return port > 0 ? port : nil
         case .stopping(let port):
             return port
         }
@@ -250,6 +281,18 @@ public struct EmulatorInstance: Identifiable, Equatable, Sendable {
     public var diskUsageBytes: Int64
     public var hasStaleLocks: Bool
     public var avdDirPath: String
+    public var process: RunningProcessInfo?
+
+    public var nativeEndpoint: EmulatorEndpoint? {
+        guard let process, process.avdId == id, process.pid == state.pid, process.port == state.activePort,
+              let grpc = process.grpcPort, let started = process.started else { return nil }
+        return EmulatorEndpoint(pid: process.pid, avd: id, directory: avdDirPath, console: process.port,
+                                port: grpc, started: started)
+    }
+
+    public var readOnly: Bool {
+        state.isRunning && (state.activePort == nil || process?.started == nil)
+    }
 
     public init(
         config: AVDConfig,
@@ -284,18 +327,62 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
     public var gridColumns: Int
     public var gridWindowWidth: Int
     public var gridGap: Int
+    public var nativePlayerEnabled: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case sdkRoot, defaultRamdiskPath, defaultAutoLaunchPackage, batchLaunchIntervalSeconds
+        case gridColumns, gridWindowWidth, gridGap, nativePlayerEnabled
+    }
+
+    public init(sdkRoot: String, defaultRamdiskPath: String, defaultAutoLaunchPackage: String,
+                batchLaunchIntervalSeconds: Int, gridColumns: Int, gridWindowWidth: Int,
+                gridGap: Int, nativePlayerEnabled: Bool = true) {
+        self.sdkRoot = sdkRoot
+        self.defaultRamdiskPath = defaultRamdiskPath
+        self.defaultAutoLaunchPackage = defaultAutoLaunchPackage
+        self.batchLaunchIntervalSeconds = batchLaunchIntervalSeconds
+        self.gridColumns = gridColumns
+        self.gridWindowWidth = gridWindowWidth
+        self.gridGap = gridGap
+        self.nativePlayerEnabled = nativePlayerEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        sdkRoot = try values.decode(String.self, forKey: .sdkRoot)
+        defaultRamdiskPath = try values.decode(String.self, forKey: .defaultRamdiskPath)
+        defaultAutoLaunchPackage = try values.decode(String.self, forKey: .defaultAutoLaunchPackage)
+        batchLaunchIntervalSeconds = try values.decode(Int.self, forKey: .batchLaunchIntervalSeconds)
+        gridColumns = try values.decode(Int.self, forKey: .gridColumns)
+        gridWindowWidth = try values.decode(Int.self, forKey: .gridWindowWidth)
+        gridGap = try values.decode(Int.self, forKey: .gridGap)
+        nativePlayerEnabled = try values.decodeIfPresent(Bool.self, forKey: .nativePlayerEnabled) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(sdkRoot, forKey: .sdkRoot)
+        try values.encode(defaultRamdiskPath, forKey: .defaultRamdiskPath)
+        try values.encode(defaultAutoLaunchPackage, forKey: .defaultAutoLaunchPackage)
+        try values.encode(batchLaunchIntervalSeconds, forKey: .batchLaunchIntervalSeconds)
+        try values.encode(gridColumns, forKey: .gridColumns)
+        try values.encode(gridWindowWidth, forKey: .gridWindowWidth)
+        try values.encode(gridGap, forKey: .gridGap)
+        try values.encode(nativePlayerEnabled, forKey: .nativePlayerEnabled)
+    }
 
     public static func makeDefault() -> GlobalSettings {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let sdk = "\(home)/Library/Android/sdk"
         return GlobalSettings(
             sdkRoot: sdk,
-            defaultRamdiskPath: "\(sdk)/LR71-root.img",
+            defaultRamdiskPath: "",
             defaultAutoLaunchPackage: "com.nx.nxprojit",
             batchLaunchIntervalSeconds: 5,
             gridColumns: 3,
             gridWindowWidth: 360,
-            gridGap: 16
+            gridGap: 16,
+            nativePlayerEnabled: true
         )
     }
 
@@ -313,6 +400,9 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
 }
 
 public struct PersistedStore: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 1
+    // Unversioned profiles.json files predate the first schema.
+    public internal(set) var schemaVersion: Int? = currentSchemaVersion
     public var settings: GlobalSettings
     public var profiles: [String: InstanceProfile]
 

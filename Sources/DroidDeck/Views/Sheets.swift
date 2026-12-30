@@ -2,15 +2,61 @@ import DroidDeckCore
 import AppKit
 import SwiftUI
 
+// MARK: - Shared Sheet Header Chrome
+
+private struct SheetHeader<Trailing: View>: View {
+    let icon: String
+    let title: String
+    let subtitle: String?
+    @ViewBuilder let trailing: () -> Trailing
+    @Environment(\.colorScheme) private var scheme
+
+    init(icon: String, title: String, subtitle: String? = nil, @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }) {
+        self.icon = icon
+        self.title = title
+        self.subtitle = subtitle
+        self.trailing = trailing
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(DeckTheme.brandGradient)
+                    .frame(width: 34, height: 34)
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 15, weight: .bold))
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .background(DeckTheme.sidebarBackground(scheme))
+    }
+}
+
 // MARK: - Create or APFS Clone Sheet
 
 public struct CreateOrCloneSheet: View {
     enum Mode: String, CaseIterable {
-        case clone = "秒级克隆现有模拟器"
-        case fresh = "新建纯净模拟器"
+        case clone = "秒级克隆"
+        case fresh = "新建纯净设备"
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var vm: ManagerViewModel
 
     @LocalState private var mode: Mode
@@ -47,21 +93,21 @@ public struct CreateOrCloneSheet: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("新建 / 克隆模拟器")
-                    .font(.headline)
-                Spacer()
+            SheetHeader(
+                icon: mode == .clone ? "doc.on.doc.fill" : "plus.app.fill",
+                title: "新建 / 克隆模拟器",
+                subtitle: mode == .clone ? "APFS 写时复制，秒级完成且几乎不额外占盘" : "从本地系统镜像初始化全新 Android 设备"
+            ) {
                 Picker("", selection: $mode) {
                     ForEach(Mode.allCases, id: \.self) { m in
                         Text(m.rawValue).tag(m)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 320)
+                .frame(width: 230)
             }
-            .padding()
 
-            Divider()
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
 
             Form {
                 if mode == .clone {
@@ -71,40 +117,41 @@ public struct CreateOrCloneSheet: View {
                 }
 
                 if let errorText {
-                    Text(errorText)
+                    Label(errorText, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(DeckTheme.danger)
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(DeckTheme.canvasBackground(scheme))
 
-            Divider()
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
 
             HStack {
                 if mode == .clone {
-                    Label("使用 APFS 写时复制，秒级克隆且初始几乎不占额外空间", systemImage: "bolt.fill")
+                    Label("自动剔除锁文件与运行态缓存，克隆体完全独立", systemImage: "bolt.fill")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("取消") { dismiss() }
+                    .buttonStyle(DeckSecondaryButtonStyle())
                     .keyboardShortcut(.cancelAction)
                 Button(mode == .clone ? "开始克隆" : "立即创建") {
                     submit()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(DeckPrimaryButtonStyle())
                 .disabled(isSubmitting || (mode == .clone && selectedSource == nil))
                 .keyboardShortcut(.defaultAction)
             }
-            .padding()
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(DeckTheme.sidebarBackground(scheme))
         }
-        .frame(width: 560, height: mode == .clone ? 400 : 520)
-        .onAppear {
-            prefillSuggestedNames()
-        }
-        .onChange(of: selectedSourceId) { _, _ in
-            prefillSuggestedNames()
-        }
+        .frame(width: 600, height: mode == .clone ? 430 : 560)
+        .onAppear { prefillSuggestedNames() }
+        .onChange(of: selectedSourceId) { _, _ in prefillSuggestedNames() }
         .onChange(of: mode) { _, _ in
             errorText = nil
             prefillSuggestedNames()
@@ -115,7 +162,7 @@ public struct CreateOrCloneSheet: View {
     private var cloneFormSection: some View {
         Section("选择克隆源") {
             if vm.instances.isEmpty {
-                Text("暂无可克隆的模拟器，请切换到「新建纯净模拟器」。")
+                Text("暂无可克隆的模拟器，请切换到「新建纯净设备」。")
                     .foregroundStyle(.secondary)
             } else {
                 Picker("源模拟器", selection: $selectedSourceId) {
@@ -127,7 +174,7 @@ public struct CreateOrCloneSheet: View {
                 if let src = selectedSource, src.state.isRunning {
                     Label("源模拟器正在运行，请先停止它再克隆，以免镜像写入冲突损坏。", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DeckTheme.amber)
                 }
             }
         }
@@ -135,7 +182,7 @@ public struct CreateOrCloneSheet: View {
         Section("新模拟器信息") {
             TextField("显示名称", text: $displayName)
             TextField("AVD ID（仅英文/数字/下划线）", text: $avdId)
-            Stepper("固定端口：\(port)（偶数）", value: $port, in: 5554...5680, step: 2)
+            Stepper("首选端口：\(String(port))（偶数）", value: $port, in: 5554...5680, step: 2)
         }
     }
 
@@ -144,12 +191,29 @@ public struct CreateOrCloneSheet: View {
         Section("基本信息") {
             TextField("显示名称", text: $displayName)
             TextField("AVD ID（仅英文/数字/下划线）", text: $avdId)
-            Stepper("固定端口：\(port)（偶数）", value: $port, in: 5554...5680, step: 2)
+            Stepper("首选端口：\(String(port))（偶数）", value: $port, in: 5554...5680, step: 2)
 
             if vm.systemImages.isEmpty {
-                Text("未在 \(vm.settings.sdkRoot)/system-images 找到系统镜像")
-                    .foregroundStyle(.red)
-                    .font(.caption)
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(DeckTheme.amber)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("尚未安装本地 Android 系统镜像")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("可一键从 Google 官方源下载 Android 7.1.1（约 294 MB）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("前往下载") {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            vm.activeSheet = .imageCenter
+                        }
+                    }
+                    .buttonStyle(DeckPrimaryButtonStyle(compact: true))
+                }
+                .padding(.vertical, 4)
             } else {
                 Picker("系统镜像", selection: $selectedImageRelPath) {
                     ForEach(vm.systemImages) { img in
@@ -160,8 +224,9 @@ public struct CreateOrCloneSheet: View {
         }
 
         Section("硬件档位预设") {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 ForEach(HardwarePreset.presets) { preset in
+                    let active = selectedPresetId == preset.id
                     Button {
                         selectedPresetId = preset.id
                         cpuCores = preset.cpuCores
@@ -170,19 +235,31 @@ public struct CreateOrCloneSheet: View {
                         lcdHeight = preset.height
                         lcdDensity = preset.dpi
                     } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(preset.title).font(.caption.weight(.semibold))
-                            Text(preset.subtitle).font(.caption2).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(preset.title)
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(active ? DeckTheme.accent : .primary)
+                                Spacer()
+                                if active {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(DeckTheme.accent)
+                                }
+                            }
+                            Text(preset.subtitle)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
+                        .padding(10)
                         .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(selectedPresetId == preset.id ? Color.accentColor.opacity(0.15) : Color(nsColor: .controlBackgroundColor))
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(active ? DeckTheme.accent.opacity(0.14) : DeckTheme.elevatedSurface(scheme))
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(selectedPresetId == preset.id ? Color.accentColor : Color.primary.opacity(0.1), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(active ? DeckTheme.accent : DeckTheme.border(scheme), lineWidth: active ? 1.5 : 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -190,7 +267,7 @@ public struct CreateOrCloneSheet: View {
             }
 
             Stepper("CPU 核数：\(cpuCores) 核", value: $cpuCores, in: 1...8)
-            Stepper("内存大小：\(ramMB) MB", value: $ramMB, in: 512...8192, step: 512)
+            Stepper("内存大小：\(String(ramMB)) MB", value: $ramMB, in: 512...8192, step: 512)
         }
 
         Section("常用定制") {
@@ -205,8 +282,8 @@ public struct CreateOrCloneSheet: View {
             displayName = "\(src.config.displayName) \(port)"
             avdId = AVDStore.sanitizeAvdId("\(src.config.avdId)_\(port)")
         } else {
-            displayName = "安卓 7.1 模拟器 \(port)"
-            avdId = "LR_Android71_\(port)"
+            displayName = "Android 模拟器 \(port)"
+            avdId = "Android_\(port)"
         }
     }
 
@@ -284,6 +361,7 @@ public struct CreateOrCloneSheet: View {
 
 public struct EditProfileSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var vm: ManagerViewModel
     let original: EmulatorInstance
 
@@ -300,38 +378,31 @@ public struct EditProfileSheet: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("参数设置 · \(original.config.displayName)")
-                        .font(.headline)
-                    Text("AVD ID: \(original.config.avdId)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
+            SheetHeader(
+                icon: "slider.horizontal.3",
+                title: "设备参数 · \(original.config.displayName)",
+                subtitle: "AVD ID: \(original.config.avdId)"
+            ) {
                 if original.state.isRunning {
-                    Text("运行中修改需重启生效")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    DeckBadge("重启后生效", icon: "arrow.triangle.2.circlepath", tint: DeckTheme.amber)
                 }
             }
-            .padding()
 
-            Divider()
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
 
             Form {
                 Section("基本与端口") {
                     TextField("显示名称", text: $config.displayName)
                     TextField("备注标签（可选）", text: $profile.note)
-                    Stepper("固定端口：\(profile.preferredPort)（ADB: emulator-\(profile.preferredPort)）",
+                    Stepper("首选端口：\(String(profile.preferredPort))（ADB: emulator-\(String(profile.preferredPort))）",
                             value: $profile.preferredPort, in: 5554...5680, step: 2)
                 }
 
                 Section("性能与显示") {
-                    Stepper("CPU 核数：\(config.cpuCores) 核", value: $config.cpuCores, in: 1...8)
-                    Stepper("内存大小：\(config.ramMB) MB", value: $config.ramMB, in: 512...8192, step: 256)
+                    Stepper("CPU 核数：\(String(config.cpuCores)) 核", value: $config.cpuCores, in: 1...8)
+                    Stepper("内存大小：\(String(config.ramMB)) MB", value: $config.ramMB, in: 512...8192, step: 256)
 
-                    Menu("套用分辨率预设（当前 \(config.lcdWidth)×\(config.lcdHeight) @ \(config.lcdDensity)dpi）") {
+                    Menu("套用分辨率预设（当前 \(String(config.lcdWidth))×\(String(config.lcdHeight)) @ \(String(config.lcdDensity))dpi）") {
                         ForEach(ResolutionPreset.presets) { p in
                             Button(p.label) {
                                 config.lcdWidth = p.width
@@ -376,6 +447,10 @@ public struct EditProfileSheet: View {
                     }
                     TextField("启动就绪后自动打开 App 包名", text: $profile.autoLaunchPackage)
                     Toggle("开启 macOS 键位转发（快捷键/Ctrl）", isOn: $config.enforceKeycodeForwarding)
+                    Toggle("使用原生播放窗口（下次启动生效）", isOn: Binding(
+                        get: { profile.useNativeWindow ?? true },
+                        set: { profile.useNativeWindow = $0 }
+                    ))
                     Toggle("关闭模拟器声音 (-no-audio)", isOn: $profile.noAudio)
                     Toggle("跳过开机动画 (-no-boot-anim)", isOn: $profile.noBootAnim)
                     Toggle("禁用快照 (-no-snapshot)", isOn: $profile.noSnapshot)
@@ -387,16 +462,21 @@ public struct EditProfileSheet: View {
                 }
 
                 if let errorText {
-                    Text(errorText).foregroundStyle(.red).font(.caption)
+                    Label(errorText, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(DeckTheme.danger)
+                        .font(.caption)
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(DeckTheme.canvasBackground(scheme))
 
-            Divider()
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
 
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
+                    .buttonStyle(DeckSecondaryButtonStyle())
                     .keyboardShortcut(.cancelAction)
                 Button("保存配置") {
                     profile.useKeycodeForwarding = config.enforceKeycodeForwarding
@@ -411,12 +491,14 @@ public struct EditProfileSheet: View {
                         errorText = error.localizedDescription
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(DeckPrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
             }
-            .padding()
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(DeckTheme.sidebarBackground(scheme))
         }
-        .frame(width: 580, height: 610)
+        .frame(width: 600, height: 640)
     }
 }
 
@@ -424,6 +506,7 @@ public struct EditProfileSheet: View {
 
 public struct LogViewerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var vm: ManagerViewModel
     let instance: EmulatorInstance
 
@@ -448,53 +531,56 @@ public struct LogViewerSheet: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("运行日志 · \(instance.config.displayName)")
-                        .font(.headline)
-                    Text(logURL.path)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                TextField("过滤关键字", text: $filterText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 160)
-                Toggle("自动刷新", isOn: $autoRefresh)
-                    .toggleStyle(.checkbox)
-                Button("清空") {
-                    try? vm.toolbox.clearLog(url: logURL)
-                    reloadLog()
-                }
-                Button("定位文件") {
-                    NSWorkspace.shared.activateFileViewerSelecting([logURL])
+            SheetHeader(
+                icon: "doc.text.magnifyingglass",
+                title: "运行日志 · \(instance.config.displayName)",
+                subtitle: logURL.path
+            ) {
+                HStack(spacing: 8) {
+                    TextField("过滤关键字", text: $filterText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 150)
+                    Toggle("自动刷新", isOn: $autoRefresh)
+                        .toggleStyle(.checkbox)
+                    Button("清空") {
+                        try? vm.toolbox.clearLog(url: logURL)
+                        reloadLog()
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                    Button("定位") {
+                        NSWorkspace.shared.activateFileViewerSelecting([logURL])
+                    }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                 }
             }
-            .padding()
 
-            Divider()
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
 
             ScrollView {
                 Text(displayedText)
                     .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.85, green: 0.90, blue: 0.92))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
+                    .padding(14)
             }
-            .background(Color(nsColor: .textBackgroundColor))
+            .background(Color(red: 0.06, green: 0.072, blue: 0.09))
 
-            Divider()
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
 
             HStack {
                 Button("手动刷新") { reloadLog() }
+                    .buttonStyle(DeckSecondaryButtonStyle(compact: true))
                 Spacer()
                 Button("关闭") { dismiss() }
+                    .buttonStyle(DeckPrimaryButtonStyle(compact: true))
                     .keyboardShortcut(.cancelAction)
             }
-            .padding()
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(DeckTheme.sidebarBackground(scheme))
         }
-        .frame(width: 720, height: 500)
+        .frame(width: 760, height: 520)
         .onAppear {
             logURL = vm.toolbox.resolveLogFileURL(for: instance, settings: vm.settings)
             reloadLog()
@@ -516,6 +602,7 @@ public struct LogViewerSheet: View {
 
 public struct GlobalSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var vm: ManagerViewModel
     @LocalState private var draft: GlobalSettings
     @LocalState private var axTrusted: Bool = WindowArranger.isAccessibilityTrusted(prompt: false)
@@ -525,22 +612,60 @@ public struct GlobalSettingsSheet: View {
         _draft = State(initialValue: vm.settings)
     }
 
+    private var sdkReport: SDKEnvironmentReport {
+        SDKEnvironmentChecker.inspect(settings: draft, runtime: vm.runtime)
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("全局设置")
-                    .font(.headline)
-                Spacer()
-            }
-            .padding()
+            SheetHeader(
+                icon: "gearshape.fill",
+                title: "全局与引擎设置",
+                subtitle: "管理模拟器引擎、系统镜像存储与宫格排列规则"
+            )
 
-            Divider()
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
 
             Form {
-                Section("Android SDK 与默认配置") {
-                    TextField("Android SDK 路径", text: $draft.sdkRoot)
+                Section("引擎状态") {
+                    HStack {
+                        Label(
+                            vm.runtime.isBundled ? "已启用内置引擎（Google Emulator + ADB）" : "使用外部 Android SDK",
+                            systemImage: vm.runtime.isBundled ? "checkmark.seal.fill" : "shippingbox"
+                        )
+                        .foregroundStyle(vm.runtime.isBundled ? DeckTheme.accent : .primary)
+                        Spacer()
+                        DeckBadge(vm.runtime.kind.rawValue, tint: vm.runtime.isBundled ? DeckTheme.accent : .secondary)
+                    }
+                    Text("已发现 \(vm.systemImages.count) 个本地系统镜像 · 默认下载目录：\(vm.runtime.managedImagesRoot)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                Section("外部 SDK 兼容与默认配置") {
+                    TextField("外部 Android SDK 路径（可选回退）", text: $draft.sdkRoot)
                     TextField("默认 Root Ramdisk 镜像", text: $draft.defaultRamdiskPath)
                     TextField("新建默认自启 App 包名", text: $draft.defaultAutoLaunchPackage)
+                    Toggle("启用原生播放窗口（发布开关）", isOn: $draft.nativePlayerEnabled)
+                }
+
+                Section("运行环境检查") {
+                    Label(sdkReport.isReady ? "模拟器引擎与 ADB 已就绪" : "发现环境问题",
+                          systemImage: sdkReport.isReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(sdkReport.isReady ? DeckTheme.accent : DeckTheme.amber)
+                    if sdkReport.issues.isEmpty {
+                        Text("启动模拟器前会再次核验当前实例的系统镜像和 Root Ramdisk。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(sdkReport.issues, id: \.self) { issue in
+                            Text(issue)
+                                .font(.caption)
+                                .foregroundStyle(DeckTheme.danger)
+                                .textSelection(.enabled)
+                        }
+                    }
                 }
 
                 Section("多开与宫格排列") {
@@ -554,13 +679,13 @@ public struct GlobalSettingsSheet: View {
                             value: $draft.gridGap, in: 4...40, step: 4)
                 }
 
-                Section("macOS 辅助功能权限（实时宫格排列所需）") {
+                Section("macOS 辅助功能权限（排列 Qt 窗口所需，原生窗口无需权限）") {
                     HStack {
                         Label(
-                            axTrusted ? "已授权，可直接移动与缩放模拟器窗口" : "未授权（仅能预设下次启动位置）",
+                            axTrusted ? "已授权，可直接移动与缩放外部 Qt 窗口" : "未授权（原生播放窗口不受影响）",
                             systemImage: axTrusted ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
                         )
-                        .foregroundStyle(axTrusted ? .green : .orange)
+                        .foregroundStyle(axTrusted ? DeckTheme.accent : DeckTheme.amber)
                         Spacer()
                         if !axTrusted {
                             Button("打开系统设置") {
@@ -575,25 +700,31 @@ public struct GlobalSettingsSheet: View {
                         }
                     }
                 }
+
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(DeckTheme.canvasBackground(scheme))
 
-            Divider()
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
 
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
+                    .buttonStyle(DeckSecondaryButtonStyle())
                     .keyboardShortcut(.cancelAction)
                 Button("保存") {
                     try? vm.saveGlobalSettings(draft)
                     dismiss()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(DeckPrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
             }
-            .padding()
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(DeckTheme.sidebarBackground(scheme))
         }
-        .frame(width: 560, height: 470)
+        .frame(width: 590, height: 540)
     }
 }
 
@@ -601,40 +732,261 @@ public struct GlobalSettingsSheet: View {
 
 public struct APKResultsSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     let fileName: String
     let results: [APKInstallResult]
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("APK 批量安装结果 · \(fileName)")
-                    .font(.headline)
-                Spacer()
-            }
-            .padding()
+            SheetHeader(
+                icon: "shippingbox.fill",
+                title: "APK 批量安装结果",
+                subtitle: fileName
+            )
 
-            Divider()
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
 
             List(results) { item in
-                HStack {
+                HStack(spacing: 10) {
                     Image(systemName: item.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                        .foregroundStyle(item.success ? .green : .red)
+                        .font(.system(size: 16))
+                        .foregroundStyle(item.success ? DeckTheme.accent : DeckTheme.danger)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(item.displayName).font(.body.weight(.medium))
+                        Text(item.displayName).font(.system(size: 13, weight: .semibold))
                         Text(item.message).font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                .padding(.vertical, 3)
             }
+            .scrollContentBackground(.hidden)
+            .background(DeckTheme.canvasBackground(scheme))
 
-            Divider()
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
 
             HStack {
                 Spacer()
                 Button("确定") { dismiss() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(DeckPrimaryButtonStyle())
             }
-            .padding()
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(DeckTheme.sidebarBackground(scheme))
         }
-        .frame(width: 460, height: 320)
+        .frame(width: 480, height: 340)
+    }
+}
+
+// MARK: - Google Official System Image Center Sheet
+
+public struct ImageCenterSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    @ObservedObject var vm: ManagerViewModel
+    @LocalState private var acceptedLicense: Bool = true
+
+    public init(vm: ManagerViewModel) {
+        self.vm = vm
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            SheetHeader(
+                icon: "opticaldisc.fill",
+                title: "系统镜像管理",
+                subtitle: "自动复用本地镜像，缺失时直接从 Google 官方源高速拉取并校验"
+            ) {
+                Button {
+                    vm.loadImageCatalog(force: true)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                        Text("刷新列表")
+                    }
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                .disabled(vm.isLoadingCatalog)
+            }
+
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
+
+            VStack(spacing: 12) {
+                // Bundled engine status banner
+                HStack(spacing: 10) {
+                    Image(systemName: vm.runtime.isBundled ? "checkmark.seal.fill" : "info.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(vm.runtime.isBundled ? DeckTheme.accent : DeckTheme.syncBlue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(vm.runtime.isBundled
+                             ? "内置模拟器引擎与 ADB 已就绪，仅需下载 Android 系统镜像即可开箱使用"
+                             : "当前使用外部 SDK 引擎（打包安装后将自动启用内置引擎）")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("本机已安装 \(vm.systemImages.count) 个镜像 · 下载将保存至 \(EngineRuntimeResolver.preferredDownloadSDKRoot(settings: vm.settings, managedImagesRoot: vm.runtime.managedImagesRoot))")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                .padding(11)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(DeckTheme.cardBackground(scheme))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(DeckTheme.border(scheme), lineWidth: 1)
+                )
+
+                // Active download progress banner
+                if let progress = vm.imageDownload {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack {
+                            Text(progress.stage)
+                                .font(.system(size: 12, weight: .semibold))
+                            Spacer()
+                            Text("\(Int((progress.fraction * 100).rounded()))%")
+                                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(DeckTheme.accent)
+                            Button("取消") {
+                                vm.cancelImageDownload()
+                            }
+                            .buttonStyle(DeckSecondaryButtonStyle(compact: true, destructive: true))
+                        }
+                        ProgressView(value: progress.fraction, total: 1.0)
+                            .tint(DeckTheme.accent)
+                    }
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(DeckTheme.accent.opacity(0.10))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(DeckTheme.accent.opacity(0.35), lineWidth: 1)
+                    )
+                }
+
+                // Catalog list
+                if vm.isLoadingCatalog && vm.remoteImages.isEmpty {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在从 Google 官方仓库获取 ARM64 系统镜像清单...")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let error = vm.catalogError, vm.remoteImages.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.system(size: 30))
+                            .foregroundStyle(DeckTheme.amber)
+                        Text(error)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("重试拉取") {
+                            vm.loadImageCatalog(force: true)
+                        }
+                        .buttonStyle(DeckPrimaryButtonStyle(compact: true))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(vm.remoteImages) { img in
+                                imageCatalogRow(img)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+            .background(DeckTheme.canvasBackground(scheme))
+
+            Rectangle().fill(DeckTheme.subtleDivider(scheme)).frame(height: 1)
+
+            HStack {
+                Toggle("我同意下载的镜像遵守 Google Android SDK 许可协议", isOn: $acceptedLicense)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .buttonStyle(DeckSecondaryButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(DeckTheme.sidebarBackground(scheme))
+        }
+        .frame(width: 650, height: 530)
+        .onAppear {
+            vm.loadImageCatalog()
+        }
+    }
+
+    private func imageCatalogRow(_ img: RemoteSystemImage) -> some View {
+        let installed = vm.isImageInstalled(img)
+        let isDownloadingThis = vm.imageDownload?.packagePath == img.packagePath
+
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(installed ? DeckTheme.accent.opacity(0.16) : Color.primary.opacity(0.06))
+                    .frame(width: 38, height: 38)
+                Image(systemName: installed ? "checkmark.circle.fill" : "opticaldisc")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(installed ? DeckTheme.accent : .secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(img.displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                    if img.recommended {
+                        DeckBadge("推荐", tint: DeckTheme.accent, filled: true)
+                    }
+                    if installed {
+                        DeckBadge("已安装", tint: DeckTheme.accent)
+                    }
+                }
+                Text("\(img.packagePath) · 修订 r\(img.revision) · 压缩包 \(img.formattedSize)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            if isDownloadingThis {
+                ProgressView().controlSize(.small)
+            } else if installed {
+                Button("重新下载") {
+                    vm.downloadSystemImage(img)
+                }
+                .buttonStyle(DeckSecondaryButtonStyle(compact: true))
+                .disabled(!acceptedLicense || vm.imageDownload != nil)
+            } else {
+                Button {
+                    vm.downloadSystemImage(img)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down.circle.fill")
+                        Text("下载安装")
+                    }
+                }
+                .buttonStyle(DeckPrimaryButtonStyle(compact: true))
+                .disabled(!acceptedLicense || vm.imageDownload != nil)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(DeckTheme.cardBackground(scheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(img.recommended ? DeckTheme.accent.opacity(0.32) : DeckTheme.border(scheme), lineWidth: 1)
+        )
     }
 }

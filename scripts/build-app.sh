@@ -4,10 +4,22 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="DroidDeck"
 APP_BUNDLE="/Applications/${APP_NAME}.app"
+LOCAL_ONLY=0
+if [[ "$#" -eq 1 && "$1" == "--local" ]]; then
+  LOCAL_ONLY=1
+  APP_BUNDLE="$PROJECT_DIR/dist/$APP_NAME.app"
+elif [[ "$#" -ne 0 ]]; then
+  print -u2 "Usage: scripts/build-app.sh [--local]"
+  exit 2
+fi
+WORK_DIR="$(mktemp -d -t droiddeck-package)"
+trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$WORK_DIR"' EXIT
+DESTINATION="$APP_BUNDLE"
+APP_BUNDLE="$WORK_DIR/$APP_NAME.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
-ICONSET_DIR="${PROJECT_DIR}/.build/AppIcon.iconset"
+ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
 ICON_ICNS="${RESOURCES_DIR}/AppIcon.icns"
 
 echo "▶ Building release binary..."
@@ -21,7 +33,6 @@ if [[ ! -x "$BIN_PATH" ]]; then
 fi
 
 echo "▶ Generating native macOS app icon..."
-rm -rf "$ICONSET_DIR"
 mkdir -p "$ICONSET_DIR"
 
 /usr/bin/swift - "$ICONSET_DIR" <<'SWIFT'
@@ -66,69 +77,214 @@ func renderIcon(size: Int) -> Data? {
     }
 
     // Outer macOS squircle background
-    let pad = s * 0.08
+    let pad = s * 0.088
     let bgRect = CGRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
-    let corner = s * 0.22
+    let corner = bgRect.width * 0.228
     let bgPath = CGPath(roundedRect: bgRect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+
+    // Subtle outer drop shadow for macOS icon depth
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -s * 0.018), blur: s * 0.038, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.35))
+    ctx.setFillColor(CGColor(red: 0.05, green: 0.09, blue: 0.14, alpha: 1.0))
+    ctx.addPath(bgPath)
+    ctx.fillPath()
+    ctx.restoreGState()
 
     ctx.saveGState()
     ctx.addPath(bgPath)
     ctx.clip()
 
     let colorSpace = CGColorSpaceCreateDeviceRGB()
-    let colors = [
-        CGColor(red: 0.06, green: 0.14, blue: 0.24, alpha: 1.0),
-        CGColor(red: 0.07, green: 0.42, blue: 0.36, alpha: 1.0),
-        CGColor(red: 0.16, green: 0.72, blue: 0.48, alpha: 1.0)
+    // Deep obsidian-navy to emerald-teal background gradient
+    let bgColors = [
+        CGColor(red: 0.045, green: 0.075, blue: 0.125, alpha: 1.0),
+        CGColor(red: 0.055, green: 0.185, blue: 0.225, alpha: 1.0),
+        CGColor(red: 0.050, green: 0.420, blue: 0.365, alpha: 1.0)
     ] as CFArray
-    if let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0.0, 0.55, 1.0]) {
+    if let grad = CGGradient(colorsSpace: colorSpace, colors: bgColors, locations: [0.0, 0.55, 1.0]) {
         ctx.drawLinearGradient(
             grad,
-            start: CGPoint(x: bgRect.minX, y: bgRect.minY),
-            end: CGPoint(x: bgRect.maxX, y: bgRect.maxY),
+            start: CGPoint(x: bgRect.minX, y: bgRect.maxY),
+            end: CGPoint(x: bgRect.maxX, y: bgRect.minY),
             options: []
         )
     }
 
-    // Subtle top sheen
-    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.10))
-    ctx.fillEllipse(in: CGRect(x: bgRect.minX - s * 0.1, y: bgRect.midY, width: bgRect.width * 1.2, height: bgRect.height * 0.75))
+    // Soft emerald radial aurora behind the phone
+    let auroraColors = [
+        CGColor(red: 0.18, green: 0.90, blue: 0.62, alpha: 0.42),
+        CGColor(red: 0.05, green: 0.68, blue: 0.72, alpha: 0.12),
+        CGColor(red: 0.05, green: 0.20, blue: 0.26, alpha: 0.0)
+    ] as CFArray
+    if let radial = CGGradient(colorsSpace: colorSpace, colors: auroraColors, locations: [0.0, 0.55, 1.0]) {
+        let center = CGPoint(x: bgRect.midX, y: bgRect.midY + s * 0.04)
+        ctx.drawRadialGradient(
+            radial,
+            startCenter: center, startRadius: s * 0.02,
+            endCenter: center, endRadius: bgRect.width * 0.58,
+            options: []
+        )
+    }
+
+    // Top-left subtle glass highlight
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.06))
+    ctx.fillEllipse(in: CGRect(x: bgRect.minX - s * 0.12, y: bgRect.midY + s * 0.06, width: bgRect.width * 1.24, height: bgRect.height * 0.62))
     ctx.restoreGState()
 
-    // Crisp 2x2 multi-instance phone grid
-    let gridMargin = s * 0.22
-    let gap = s * 0.065
-    let tileSize = (s - gridMargin * 2 - gap) / 2.0
-    let tileCorner = tileSize * 0.22
+    // Crisp 1px inner rim light on icon edge
+    ctx.saveGState()
+    let rimInset = max(0.75, s * 0.006)
+    let rimRect = bgRect.insetBy(dx: rimInset, dy: rimInset)
+    let rimPath = CGPath(roundedRect: rimRect, cornerWidth: corner - rimInset, cornerHeight: corner - rimInset, transform: nil)
+    ctx.addPath(rimPath)
+    ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.20))
+    ctx.setLineWidth(max(1.0, s * 0.011))
+    ctx.strokePath()
+    ctx.restoreGState()
 
-    let tileColors: [CGColor] = [
-        CGColor(red: 0.98, green: 0.99, blue: 1.00, alpha: 0.96),
-        CGColor(red: 0.80, green: 0.98, blue: 0.90, alpha: 0.90),
-        CGColor(red: 0.80, green: 0.98, blue: 0.90, alpha: 0.90),
-        CGColor(red: 0.25, green: 0.92, blue: 0.56, alpha: 0.98)
-    ]
+    // Modern Android smartphone chassis (centered, balanced proportions)
+    let phoneW = bgRect.width * 0.50
+    let phoneH = bgRect.height * 0.72
+    let phoneRect = CGRect(
+        x: bgRect.midX - phoneW / 2,
+        y: bgRect.midY - phoneH / 2,
+        width: phoneW,
+        height: phoneH
+    )
+    let phoneCorner = phoneW * 0.20
+    let phonePath = CGPath(roundedRect: phoneRect, cornerWidth: phoneCorner, cornerHeight: phoneCorner, transform: nil)
 
-    for idx in 0..<4 {
-        let row = idx / 2
-        let col = idx % 2
-        let x = gridMargin + CGFloat(col) * (tileSize + gap)
-        let y = gridMargin + CGFloat(1 - row) * (tileSize + gap)
-        let rect = CGRect(x: x, y: y, width: tileSize, height: tileSize)
-        let path = CGPath(roundedRect: rect, cornerWidth: tileCorner, cornerHeight: tileCorner, transform: nil)
-        ctx.setFillColor(tileColors[idx])
-        ctx.addPath(path)
+    // Phone drop shadow
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -s * 0.02), blur: s * 0.055, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.48))
+    ctx.setFillColor(CGColor(red: 0.08, green: 0.11, blue: 0.15, alpha: 1.0))
+    ctx.addPath(phonePath)
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    // Phone metallic outer body gradient
+    ctx.saveGState()
+    ctx.addPath(phonePath)
+    ctx.clip()
+    let chassisColors = [
+        CGColor(red: 0.24, green: 0.30, blue: 0.37, alpha: 1.0),
+        CGColor(red: 0.11, green: 0.14, blue: 0.19, alpha: 1.0)
+    ] as CFArray
+    if let grad = CGGradient(colorsSpace: colorSpace, colors: chassisColors, locations: [0.0, 1.0]) {
+        ctx.drawLinearGradient(
+            grad,
+            start: CGPoint(x: phoneRect.minX, y: phoneRect.maxY),
+            end: CGPoint(x: phoneRect.maxX, y: phoneRect.minY),
+            options: []
+        )
+    }
+    ctx.restoreGState()
+
+    // Inner bright screen with vibrant emerald-cyan Android glow
+    let bezel = max(1.5, phoneW * 0.068)
+    let screenRect = phoneRect.insetBy(dx: bezel, dy: bezel)
+    let screenCorner = max(2.0, phoneCorner - bezel * 0.85)
+    let screenPath = CGPath(roundedRect: screenRect, cornerWidth: screenCorner, cornerHeight: screenCorner, transform: nil)
+
+    ctx.saveGState()
+    ctx.addPath(screenPath)
+    ctx.clip()
+    let screenColors = [
+        CGColor(red: 0.05, green: 0.56, blue: 0.52, alpha: 1.0),
+        CGColor(red: 0.12, green: 0.82, blue: 0.52, alpha: 1.0),
+        CGColor(red: 0.26, green: 0.92, blue: 0.62, alpha: 1.0)
+    ] as CFArray
+    if let grad = CGGradient(colorsSpace: colorSpace, colors: screenColors, locations: [0.0, 0.58, 1.0]) {
+        ctx.drawLinearGradient(
+            grad,
+            start: CGPoint(x: screenRect.minX, y: screenRect.minY),
+            end: CGPoint(x: screenRect.maxX, y: screenRect.maxY),
+            options: []
+        )
+    }
+    // Subtle diagonal glass glare across screen
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.14))
+    let glare = CGMutablePath()
+    glare.move(to: CGPoint(x: screenRect.minX, y: screenRect.maxY))
+    glare.addLine(to: CGPoint(x: screenRect.maxX, y: screenRect.maxY))
+    glare.addLine(to: CGPoint(x: screenRect.maxX, y: screenRect.midY + screenRect.height * 0.12))
+    glare.addLine(to: CGPoint(x: screenRect.minX, y: screenRect.midY - screenRect.height * 0.06))
+    glare.closeSubpath()
+    ctx.addPath(glare)
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    // Crisp phone frame highlight
+    ctx.saveGState()
+    ctx.addPath(phonePath)
+    ctx.setStrokeColor(CGColor(red: 0.85, green: 0.96, blue: 0.94, alpha: 0.45))
+    ctx.setLineWidth(max(0.8, s * 0.010))
+    ctx.strokePath()
+    ctx.restoreGState()
+
+    // Clean modern Android robot head silhouette centered on the screen (CoreGraphics y points up)
+    let cx = screenRect.midX
+    let headRadius = screenRect.width * 0.34
+    let headBaseY = screenRect.midY - headRadius * 0.24
+
+    // Two iconic antennae
+    ctx.saveGState()
+    ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.97))
+    ctx.setLineWidth(max(1.4, headRadius * 0.155))
+    ctx.setLineCap(.round)
+    let antAngle: CGFloat = .pi / 3.15 // ~57 degrees from horizontal
+    for sign in [-1.0, 1.0] as [CGFloat] {
+        let startX = cx + sign * cos(antAngle) * (headRadius * 0.78)
+        let startY = headBaseY + sin(antAngle) * (headRadius * 0.78)
+        let endX = cx + sign * cos(antAngle) * (headRadius * 1.36)
+        let endY = headBaseY + sin(antAngle) * (headRadius * 1.36)
+        ctx.move(to: CGPoint(x: startX, y: startY))
+        ctx.addLine(to: CGPoint(x: endX, y: endY))
+        ctx.strokePath()
+    }
+    ctx.restoreGState()
+
+    // Semicircle head dome with softly rounded bottom corners
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -s * 0.008), blur: s * 0.025, color: CGColor(red: 0.02, green: 0.24, blue: 0.18, alpha: 0.28))
+    let headPath = CGMutablePath()
+    headPath.addArc(center: CGPoint(x: cx, y: headBaseY), radius: headRadius, startAngle: 0, endAngle: .pi, clockwise: false)
+    headPath.closeSubpath()
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.98))
+    ctx.addPath(headPath)
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    // Two eyes punched cleanly in deep emerald
+    let eyeR = max(1.0, headRadius * 0.125)
+    let eyeOffsetX = headRadius * 0.42
+    let eyeY = headBaseY + headRadius * 0.44
+    ctx.setFillColor(CGColor(red: 0.05, green: 0.44, blue: 0.36, alpha: 1.0))
+    for sign in [-1.0, 1.0] as [CGFloat] {
+        let eyeRect = CGRect(x: cx + sign * eyeOffsetX - eyeR, y: eyeY - eyeR, width: eyeR * 2, height: eyeR * 2)
+        ctx.fillEllipse(in: eyeRect)
+    }
+
+    // Minimal home indicator bar at bottom of screen
+    if size >= 48 {
+        let indW = screenRect.width * 0.38
+        let indH = max(1.8, screenRect.height * 0.024)
+        let indRect = CGRect(x: cx - indW / 2, y: screenRect.minY + screenRect.height * 0.07, width: indW, height: indH)
+        let indPath = CGPath(roundedRect: indRect, cornerWidth: indH / 2, cornerHeight: indH / 2, transform: nil)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.78))
+        ctx.addPath(indPath)
         ctx.fillPath()
+    }
 
-        // Mini screen bar inside each tile
-        if size >= 64 {
-            let barW = tileSize * 0.42
-            let barH = max(2, tileSize * 0.08)
-            let barRect = CGRect(x: rect.midX - barW / 2, y: rect.minY + tileSize * 0.16, width: barW, height: barH)
-            let barPath = CGPath(roundedRect: barRect, cornerWidth: barH / 2, cornerHeight: barH / 2, transform: nil)
-            ctx.setFillColor(CGColor(red: 0.06, green: 0.20, blue: 0.24, alpha: 0.35))
-            ctx.addPath(barPath)
-            ctx.fillPath()
-        }
+    // Subtle top speaker pill on phone bezel
+    if size >= 64 {
+        let spkW = screenRect.width * 0.24
+        let spkH = max(1.6, screenRect.height * 0.018)
+        let spkRect = CGRect(x: cx - spkW / 2, y: screenRect.maxY - screenRect.height * 0.065, width: spkW, height: spkH)
+        let spkPath = CGPath(roundedRect: spkRect, cornerWidth: spkH / 2, cornerHeight: spkH / 2, transform: nil)
+        ctx.setFillColor(CGColor(red: 0.03, green: 0.16, blue: 0.16, alpha: 0.35))
+        ctx.addPath(spkPath)
+        ctx.fillPath()
     }
 
     NSGraphicsContext.restoreGraphicsState()
@@ -143,19 +299,30 @@ for (name, size) in specs {
 SWIFT
 
 echo "▶ Assembling ${APP_BUNDLE}..."
-# Quit existing manager app gently if running (does NOT kill running emulators)
-osascript -e 'tell application "DroidDeck" to quit' >/dev/null 2>&1 || true
-osascript -e 'tell application "安卓多开器" to quit' >/dev/null 2>&1 || true
-sleep 0.5
-
-rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_PATH" "${MACOS_DIR}/DroidDeck"
 chmod +x "${MACOS_DIR}/DroidDeck"
 
+# Bundle trimmed Google Emulator + ADB runtime if prepared (or auto-prepare from local SDK)
+RUNTIME_SRC="${PROJECT_DIR}/Runtime"
+if [[ ! -x "${RUNTIME_SRC}/emulator/emulator" || ! -x "${RUNTIME_SRC}/platform-tools/adb" ]]; then
+  if [[ -x "$HOME/Library/Android/sdk/emulator/emulator" && -x "$HOME/Library/Android/sdk/platform-tools/adb" ]]; then
+    echo "▶ Auto-preparing bundled runtime from ~/Library/Android/sdk..."
+    "${PROJECT_DIR}/scripts/prepare-runtime.sh" "$HOME/Library/Android/sdk"
+  fi
+fi
+
+if [[ -x "${RUNTIME_SRC}/emulator/emulator" && -x "${RUNTIME_SRC}/platform-tools/adb" ]]; then
+  echo "▶ Embedding bundled runtime into App Resources..."
+  mkdir -p "${RESOURCES_DIR}/Runtime"
+  /bin/cp -c -pR "${RUNTIME_SRC}/emulator" "${RESOURCES_DIR}/Runtime/emulator" 2>/dev/null || /bin/cp -pR "${RUNTIME_SRC}/emulator" "${RESOURCES_DIR}/Runtime/emulator"
+  /bin/cp -c -pR "${RUNTIME_SRC}/platform-tools" "${RESOURCES_DIR}/Runtime/platform-tools" 2>/dev/null || /bin/cp -pR "${RUNTIME_SRC}/platform-tools" "${RESOURCES_DIR}/Runtime/platform-tools"
+else
+  echo "⚠ 未找到内置 Runtime，打包后的应用将回退使用本机外部 Android SDK。"
+fi
+
 /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$ICON_ICNS"
-rm -rf "$ICONSET_DIR"
 
 cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -172,6 +339,11 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.droiddeck.app</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>com.droiddeck.open</string>
+        <key>CFBundleURLSchemes</key><array><string>droiddeck</string></array>
+    </dict></array>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -194,10 +366,35 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "▶ Signing app bundle..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+echo "▶ Signing app bundle (preserving embedded runtime Google signatures & hypervisor entitlements)..."
+codesign --force --sign - "$APP_BUNDLE"
 codesign -vvv "$APP_BUNDLE"
 
+APP_BUNDLE="$DESTINATION"
+mkdir -p "$(dirname "$APP_BUNDLE")"
+if (( ! LOCAL_ONLY )); then
+  osascript -e 'if application "DroidDeck" is running then tell application "DroidDeck" to quit' >/dev/null 2>&1 || true
+  osascript -e 'if application "安卓多开器" is running then tell application "安卓多开器" to quit' >/dev/null 2>&1 || true
+  sleep 0.5
+fi
+
+if [[ -e "$APP_BUNDLE" ]]; then
+  [[ -d "$APP_BUNDLE" && ! -L "$APP_BUNDLE" && "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_BUNDLE/Contents/Info.plist")" == com.droiddeck.app ]] || {
+    print -u2 "Refusing to replace an unrelated app at $APP_BUNDLE"
+    exit 1
+  }
+  mv "$APP_BUNDLE" "$WORK_DIR/previous.app"
+fi
+if ! mv "$WORK_DIR/$APP_NAME.app" "$APP_BUNDLE"; then
+  if [[ -d "$WORK_DIR/previous.app" ]]; then
+    mv "$WORK_DIR/previous.app" "$APP_BUNDLE" || { trap - EXIT; print -u2 "Previous app saved in $WORK_DIR"; }
+  fi
+  exit 1
+fi
+if (( LOCAL_ONLY )); then
+  echo "✓ Built $APP_BUNDLE"
+  exit 0
+fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 
 echo "✓ Installed: ${APP_BUNDLE}"

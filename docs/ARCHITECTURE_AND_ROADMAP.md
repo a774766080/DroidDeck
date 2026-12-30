@@ -1,6 +1,6 @@
-# DroidDeck · 原生模拟器窗口架构与路线图
+# DroidDeck · 原生模拟器架构与演进路线
 
-**当前状态**　v1.0 管理器已实现。以下为拟议设计。开发任务、验收条件与回退步骤见[开发计划](DEVELOPMENT_PLAN.md)。
+**当前状态**　已完成原生播放窗口、多开手势同步、可视化键鼠映射、现代化 UI 重构、**内置精简 Google 模拟器引擎 + ADB** 以及 **Google 官方系统镜像在线下载中心**（57 项单元测试全部通过）。开发验收记录见 [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md)。
 
 ## 目标与范围
 
@@ -45,18 +45,21 @@ flowchart TD
 | 原生模式，画面已打开 | 前置 / 后台挂机 | 聚焦已有窗口，或释放输入和画面流并关窗 |
 | 原生模式，画面已关闭 | 打开画面 | 验证进程后重新订阅，保持原 PID |
 | 引擎存活，连接失败 | 重试 / 查看日志 | 禁用输入，保留进程。用户明确选择重启后才切换引擎模式 |
-| 外部无窗口进程，无可用控制端点 | 查看详情 | 保留原进程，明确提示切到 Qt 需要重启 |
-| Qt 窗口进程 | 前置官方窗口 | 沿用现有控制路径，单独处理辅助功能权限 |
+| 外部无窗口进程，无可用控制端点 | 查看详情 | 保留原进程，提示通过 DroidDeck 重启以建立控制端点 |
+| 外部图形窗口进程 | 查看详情 | 不再依赖或启动 Android Emulator 的 Qt 窗口 |
 
 `ps` 的 `-no-window` 只描述引擎。统计、按钮文案与排版要结合窗口登记表。关窗仅影响显示，只有显式停止或重启才进入 `EmulatorController.stop`。
 
 ## 关键技术决策
 
-1. **传输**　保持主工程无第三方 Swift 包及 Command Line Tools 构建目标。先以隔离探针建立互操作基准，再实现所需 RPC。若自研客户端未通过协议测试，保留 Qt 默认模式，记录失败用例与成熟库的依赖、构建成本后再决定是否调整约束。
+1. **传输**　保持主工程无第三方 Swift 包及 Command Line Tools 构建目标。先以隔离探针建立互操作基准，再实现所需 RPC。自研客户端已通过协议测试，运行时固定使用本地 gRPC 控制端点。
 2. **端点**　控制台 `5554` 对应 ADB `5555`。另选 gRPC 端口，`控制台端口 + 3000` 只作候选。启动时显式启用鉴权，校验回环监听、端点归属和拒绝未授权调用。详见 [Android Emulator 端口说明](https://developer.android.com/studio/run/emulator-commandline#advanced)。
 3. **画面**　先用低分辨率 inline RGBA 验证方向和像素，再测 MMAP。共享映射允许生产者覆盖前一帧。默认复制到自有缓冲，限制在途帧数。复制能稳定交给 UI 的内存，复制期间仍可能撕裂。按测试结果选择默认传输。
 4. **输入**　优先验证有序的 `streamInputEvent`。按键与触点按实例管理，失焦和关窗前释放。中文提交优先验证用户触发的粘贴，跨实例剪贴板同步默认关闭。
-5. **分发**　先交付复用本机 SDK 的 App。运行时组件逐项核验授权、依赖和签名后再决定打包范围。
+5. **分发与运行时分层**　采用商业模拟器的「只读引擎内置、可写镜像按需拉取」分层：
+   - **内置只读引擎**：通过 `scripts/prepare-runtime.sh` 裁剪掉 Qt 库与无关架构，将 `qemu-system-aarch64-headless` 与 `adb` 打包至 `DroidDeck.app/Contents/Resources/Runtime/`（约 598 MB），打包签名仅签主程序以完整保留 Google 原生签名和 `com.apple.security.hypervisor` 权限。
+   - **可写镜像库**：通过 `EngineRuntimeResolver` 优先复用本机现有 `system-images/`，缺失时通过 `SystemImageInstaller` 从 Google 官方 `sys-img2-3.xml` 拉取 ARM64 镜像、校验 SHA-1 并解压至 `~/Library/Application Support/DroidDeck/SDK/system-images/`。
+   - **自研引擎演进边界**：`EngineBackendKind` 与 `EngineRuntimeResolver` 隔离了引擎发现与启动细节，后续自研 Apple `Virtualization.framework` / `Hypervisor.framework` 安卓内核时，可作为新后端平滑接入，不影响上层 UI、多开管理、同步器与键鼠映射。
 
 ## 协议核对依据
 
@@ -74,6 +77,5 @@ flowchart TD
 
 ## 后续路线
 
-- **阶段 0–1**　验证协议、完成原生窗口、多实例隔离和可靠性测试。
-- **阶段 2**　在稳定的实例会话上扩展同步操作、键鼠映射、定位和代理。
-- **阶段 3**　提供运行时检查和便携安装方案。许可清单与依赖调查可提前进行。
+- **已完成（v1.x）**　gRPC 协议与 MMAP 画面流、自绘原生播放窗口与右侧工具栏、多开手势同步、可视化键鼠映射、现代化深浅双主题 UI、内置精简 Google 引擎打包与 Google 官方镜像在线下载中心。
+- **下一阶段（自研引擎探索）**　基于 `EngineRuntime` 抽象层评估 Apple `Virtualization.framework` / `Hypervisor.framework` + VirtIO-GPU / Metal 渲染管线的自研轻量安卓内核，逐步减少对 Google QEMU 引擎的依赖；补齐虚拟 GPS 定位与单机独立代理面板。

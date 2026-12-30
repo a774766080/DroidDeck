@@ -14,12 +14,14 @@ public final class ToolboxService: Sendable {
         await withTaskGroup(of: APKInstallResult.self) { group in
             for target in targets {
                 group.addTask {
-                    guard let serial = target.state.adbSerial else {
+                    guard let serial = target.state.adbSerial, let process = target.process,
+                          process.pid == target.state.pid, process.port == target.state.activePort,
+                          process.avdId == target.id, await ProcessMonitor.matchesGuest(process, adbPath: adbPath) else {
                         return APKInstallResult(
                             avdId: target.config.avdId,
                             displayName: target.config.displayName,
                             success: false,
-                            message: "模拟器未运行"
+                            message: "无法核对目标实例，已取消安装"
                         )
                     }
                     let res = await ShellRunner.run(
@@ -70,18 +72,6 @@ public final class ToolboxService: Sendable {
 
     public func resolveLogFileURL(for instance: EmulatorInstance, settings: GlobalSettings) -> URL {
         let managed = EmulatorController.logFileURL(for: instance.config.avdId)
-        if FileManager.default.fileExists(atPath: managed.path) {
-            return managed
-        }
-        // Fallback to legacy SDK logs if user hasn't started via manager yet
-        let sdkURL = URL(fileURLWithPath: settings.sdkRoot)
-        if instance.config.avdId == "LR_1G_Android71" {
-            let legacy = sdkURL.appendingPathComponent("LR71-1g.log")
-            if FileManager.default.fileExists(atPath: legacy.path) { return legacy }
-        } else if instance.config.avdId == "LR_Android71" {
-            let legacy = sdkURL.appendingPathComponent("LR71.log")
-            if FileManager.default.fileExists(atPath: legacy.path) { return legacy }
-        }
         return managed
     }
 
@@ -101,31 +91,50 @@ public final class ToolboxService: Sendable {
         try "".write(to: url, atomically: true, encoding: .utf8)
     }
 
-    // MARK: - Generate Standalone .app Launcher (Headless-aware!)
+    // MARK: - Generate launcher for a registered AVD
+
+    public static func launcherID(_ url: URL?) -> String? {
+        guard let url, url.scheme == "droiddeck", url.host == "open" else { return nil }
+        let id = String(url.path.dropFirst())
+        guard id.range(of: #"^[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil,
+              id != ".", id != "..", url.absoluteString == "droiddeck://open/" + id else { return nil }
+        return id
+    }
 
     public func generateStandaloneLauncherApp(
         for instance: EmulatorInstance,
         settings: GlobalSettings,
         destinationDir: URL
     ) async throws -> URL {
+        guard Self.launcherID(URL(string: "droiddeck://open/" + instance.id)) == instance.id else {
+            throw TransportError.identity
+        }
         let safeDisplay = instance.config.displayName.replacingOccurrences(of: "/", with: "-")
         let appName = "\(safeDisplay) (\(instance.profile.preferredPort)).app"
         let appURL = destinationDir.appendingPathComponent(appName, isDirectory: true)
-        let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+        let fm = FileManager.default
+        let bundleId = "com.droiddeck.launcher.\(instance.config.avdId.lowercased())"
+        if fm.fileExists(atPath: appURL.path) {
+            let info = appURL.appendingPathComponent("Contents/Info.plist")
+            guard let data = try? Data(contentsOf: info),
+                  let fields = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  fields["CFBundleIdentifier"] as? String == bundleId,
+                  fields["CFBundleExecutable"] as? String == "Launch_" + instance.id else {
+                throw AVDStoreError.ioFailed("目标目录已有其他同名应用，请更改显示名称")
+            }
+        }
+        let staging = destinationDir.appendingPathComponent(".DroidDeck-\(UUID().uuidString).app", isDirectory: true)
+        defer { try? fm.removeItem(at: staging) }
+        let contentsURL = staging.appendingPathComponent("Contents", isDirectory: true)
         let macOSURL = contentsURL.appendingPathComponent("MacOS", isDirectory: true)
         let resourcesURL = contentsURL.appendingPathComponent("Resources", isDirectory: true)
 
-        let fm = FileManager.default
-        if fm.fileExists(atPath: appURL.path) {
-            try fm.removeItem(at: appURL)
-        }
         try fm.createDirectory(at: macOSURL, withIntermediateDirectories: true)
         try fm.createDirectory(at: resourcesURL, withIntermediateDirectories: true)
 
-        // Reuse existing Android.icns if available, or our own app's icon
+        // Reuse the manager's own icon for generated launchers.
         let candidateIcons = [
-            URL(fileURLWithPath: "/Applications/DroidDeck.app/Contents/Resources/AppIcon.icns"),
-            URL(fileURLWithPath: "/Applications/安卓 7.1 模拟器.app/Contents/Resources/Android.icns")
+            URL(fileURLWithPath: "/Applications/DroidDeck.app/Contents/Resources/AppIcon.icns")
         ]
         var iconName = "AppIcon.icns"
         if let iconSrc = candidateIcons.first(where: { fm.fileExists(atPath: $0.path) }) {
@@ -134,14 +143,15 @@ public final class ToolboxService: Sendable {
         }
 
         let execName = "Launch_\(instance.config.avdId)"
-        let bundleId = "com.droiddeck.launcher.\(instance.config.avdId.lowercased())"
+        let title = safeDisplay.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
         let plist = """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
         <plist version="1.0">
         <dict>
             <key>CFBundleDisplayName</key>
-            <string>\(safeDisplay) \(instance.profile.preferredPort)</string>
+            <string>\(title) \(instance.profile.preferredPort)</string>
             <key>CFBundleExecutable</key>
             <string>\(execName)</string>
             <key>CFBundleIconFile</key>
@@ -149,7 +159,7 @@ public final class ToolboxService: Sendable {
             <key>CFBundleIdentifier</key>
             <string>\(bundleId)</string>
             <key>CFBundleName</key>
-            <string>\(safeDisplay) \(instance.profile.preferredPort)</string>
+            <string>\(title) \(instance.profile.preferredPort)</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
@@ -163,77 +173,27 @@ public final class ToolboxService: Sendable {
         """
         try plist.write(to: contentsURL.appendingPathComponent("Info.plist"), atomically: true, encoding: .utf8)
 
-        let controller = EmulatorController(avdStore: AVDStore(), processMonitor: ProcessMonitor())
-        let launchArgs = controller.buildLaunchArguments(
-            instance: instance,
-            port: instance.profile.preferredPort,
-            headless: false
-        )
-        let quotedLaunchArgs = launchArgs.map(ShellRunner.shellQuote).joined(separator: " ")
-        let logPath = EmulatorController.logFileURL(for: instance.config.avdId).path
-        let autoPkg = instance.profile.autoLaunchPackage.trimmingCharacters(in: .whitespacesAndNewlines)
-
         let script = """
         #!/bin/zsh
-        export ANDROID_HOME=\(ShellRunner.shellQuote(settings.sdkRoot))
-        export ANDROID_SDK_ROOT="$ANDROID_HOME"
-        export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
-        AVD_ID=\(ShellRunner.shellQuote(instance.config.avdId))
-        PORT=\(instance.profile.preferredPort)
-
-        # Check if already running with GUI
-        gui_pid="$(ps -axo pid=,command= | awk -v avd="$AVD_ID" '$0 ~ /qemu-system-/ && $0 !~ /headless/ && $0 !~ /-no-window/ && index($0, "-avd " avd) {print $1; exit}')"
-        if [[ -n "$gui_pid" ]]; then
-          osascript -e "tell application \\"System Events\\" to set frontmost of (first process whose unix id is $gui_pid) to true" >/dev/null 2>&1 || true
-          exit 0
-        fi
-
-        # Check if currently running in headless (-no-window) mode
-        headless_pid="$(ps -axo pid=,command= | awk -v avd="$AVD_ID" '$0 ~ /qemu-system-/ && ($0 ~ /headless/ || $0 ~ /-no-window/) && index($0, "-avd " avd) {print $1; exit}')"
-        if [[ -n "$headless_pid" ]]; then
-          choice="$(osascript -e 'button returned of (display dialog "模拟器 '"$AVD_ID"' 当前正在后台无窗口运行，是否关闭无窗口实例并切换为带窗口模式？" buttons {"取消", "切换为有窗口"} default button "切换为有窗口" with title "DroidDeck")' 2>/dev/null)"
-          if [[ "$choice" != "切换为有窗口" ]]; then
-            exit 0
-          fi
-          adb -s "emulator-$PORT" emu kill >/dev/null 2>&1 || true
-          for _ in {1..20}; do
-            kill -0 "$headless_pid" 2>/dev/null || break
-            sleep 0.5
-          done
-          kill -0 "$headless_pid" 2>/dev/null && kill -TERM "$headless_pid" 2>/dev/null && sleep 1
-        fi
-
-        defaults write com.android.Emulator set.forwardShortcutsToDevice -int 1 2>/dev/null || true
-        defaults write com.android.Emulator set.disablePinchToZoom -bool true 2>/dev/null || true
-        defaults write com.android.Emulator set.clipboardSharing -bool true 2>/dev/null || true
-        mkdir -p \(ShellRunner.shellQuote(EmulatorController.logDirectoryURL().path))
-
-        nohup "$ANDROID_HOME/emulator/emulator" \(quotedLaunchArgs) </dev/null >\(ShellRunner.shellQuote(logPath)) 2>&1 &!
-
-        AUTO_PKG=\(ShellRunner.shellQuote(autoPkg))
-        if [[ -n "$AUTO_PKG" ]]; then
-          for _ in {1..90}; do
-            if [[ "$(adb -s "emulator-$PORT" get-state 2>/dev/null)" == "device" ]] && \
-               [[ "$(adb -s "emulator-$PORT" shell getprop sys.boot_completed 2>/dev/null | tr -d '\\r')" == "1" ]]; then
-              adb -s "emulator-$PORT" shell monkey -p "$AUTO_PKG" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
-              exit 0
-            fi
-            sleep 2
-          done
-        fi
-        exit 0
+        exec /usr/bin/open -b com.droiddeck.app \(ShellRunner.shellQuote("droiddeck://open/" + instance.id))
         """
 
         let execURL = macOSURL.appendingPathComponent(execName)
         try script.write(to: execURL, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
 
-        _ = await ShellRunner.run(
+        let signed = await ShellRunner.run(
             executable: "/usr/bin/codesign",
-            arguments: ["--force", "--deep", "--sign", "-", appURL.path],
+            arguments: ["--force", "--deep", "--sign", "-", staging.path],
             timeoutSeconds: 15
         )
 
+        guard signed.succeeded else { throw AVDStoreError.ioFailed("启动器签名失败") }
+        if fm.fileExists(atPath: appURL.path) {
+            _ = try fm.replaceItemAt(appURL, withItemAt: staging)
+        } else {
+            try fm.moveItem(at: staging, to: appURL)
+        }
         return appURL
     }
 }

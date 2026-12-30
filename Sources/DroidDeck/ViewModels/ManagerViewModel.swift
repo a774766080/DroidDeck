@@ -17,6 +17,7 @@ public enum ActiveSheet: Identifiable {
     case edit(EmulatorInstance)
     case logs(EmulatorInstance)
     case globalSettings
+    case imageCenter
     case apkResults(fileName: String, results: [APKInstallResult])
 
     public var id: String {
@@ -25,6 +26,7 @@ public enum ActiveSheet: Identifiable {
         case .edit(let inst): return "edit-\(inst.id)"
         case .logs(let inst): return "logs-\(inst.id)"
         case .globalSettings: return "settings"
+        case .imageCenter: return "images"
         case .apkResults(let name, _): return "apk-\(name)"
         }
     }
@@ -33,19 +35,35 @@ public enum ActiveSheet: Identifiable {
 @MainActor
 public final class ManagerViewModel: ObservableObject {
     @Published public var instances: [EmulatorInstance] = []
-    @Published public var selectedIds: Set<String> = []
+    @Published public var selectedIds: Set<String> = [] {
+        didSet { players.syncSelection = selectedIds }
+    }
+    @Published public private(set) var syncSourceID: String?
     @Published public var searchText: String = ""
     @Published public var settings: GlobalSettings = .makeDefault()
     @Published public var systemImages: [SystemImageInfo] = []
     @Published public var hostStats: HostStats = HostStats()
+    @Published public private(set) var runtime: ResolvedEngineRuntime = EngineRuntimeResolver.resolve(settings: .makeDefault())
+    @Published public var remoteImages: [RemoteSystemImage] = []
+    @Published public var isLoadingCatalog: Bool = false
+    @Published public var catalogError: String?
+    @Published public var imageDownload: ImageDownloadProgress?
 
     @Published public var activeSheet: ActiveSheet?
     @Published public var toast: ToastMessage?
     @Published public var batchStatusText: String?
     @Published public var isWorking: Bool = false
     @Published public var deleteCandidate: EmulatorInstance?
+    private let players = NativePlayerCoordinator()
+    private let imageInstaller = SystemImageInstaller()
+    private var imageDownloadTask: Task<Void, Never>?
+    @Published private var windowIDs = Set<String>()
+    private var refreshID = 0
+    @Published private var windowStatus = [String: String]()
+    private var launches = [String: UUID]()
 
-    private var store: PersistedStore
+    @Published public private(set) var profileError: String?
+    private var store = PersistedStore()
     private let avdStore = AVDStore()
     private let monitor = ProcessMonitor()
     private lazy var controller = EmulatorController(avdStore: avdStore, processMonitor: monitor)
@@ -53,16 +71,24 @@ public final class ManagerViewModel: ObservableObject {
     public let toolbox = ToolboxService()
 
     private var pendingStates: [String: InstanceRuntimeState] = [:]
+    private var opening: [String: Int32] = [:]
+    private var operations: [String: UUID] = [:]
     private var pollTask: Task<Void, Never>?
     private var batchTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
     public init() {
-        let loaded = avdStore.loadPersistedStore()
-        self.store = loaded
-        self.settings = loaded.settings
+        players.syncSourceChanged = { [weak self] in self?.syncSourceID = $0 }
+        players.statusChanged = { [weak self] id, text in self?.windowStatus[id] = text }
+        players.changed = { [weak self] ids in
+            guard let self else { return }
+            self.windowIDs = ids
+            // Drop status entries as soon as a native window is closed. This
+            // keeps a later instance with the same identifier from inheriting
+            // a stale connection error before its first status callback.
+            self.windowStatus = self.windowStatus.filter { ids.contains($0.key) }
+        }
         reloadFromDisk()
-        startPolling()
     }
 
     deinit {
@@ -101,20 +127,42 @@ public final class ManagerViewModel: ObservableObject {
     // MARK: - Reload & Polling
 
     public func reloadFromDisk() {
-        var mutableStore = store
-        let loaded = avdStore.loadInstances(store: &mutableStore)
+        var mutableStore: PersistedStore
+        let loaded: [EmulatorInstance]
+        do {
+            mutableStore = try avdStore.loadPersistedStore()
+            loaded = try avdStore.loadInstances(store: &mutableStore)
+        } catch {
+            pollTask?.cancel()
+            pollTask = nil
+            batchTask?.cancel()
+            profileError = error.localizedDescription
+            activeSheet = nil
+            players.reconcile([])
+            opening.removeAll()
+            instances = []
+            selectedIds = []
+            hostStats = HostStats()
+            windowStatus.removeAll()
+            return
+        }
+        profileError = nil
+        if pollTask == nil { startPolling() }
         self.store = mutableStore
         self.settings = mutableStore.settings
-        self.systemImages = avdStore.discoverSystemImages(sdkRoot: settings.sdkRoot)
+        self.runtime = EngineRuntimeResolver.resolve(settings: settings)
+        let imgRoots = EngineRuntimeResolver.imageSearchRoots(settings: settings, managedImagesRoot: runtime.managedImagesRoot)
+        self.systemImages = avdStore.discoverSystemImages(in: imgRoots)
 
         // Preserve current live runtime states while reloading disk metadata
-        let previousStates = Dictionary(uniqueKeysWithValues: instances.map { ($0.id, $0.state) })
+        let previousStates = Dictionary(uniqueKeysWithValues: instances.map { ($0.id, $0) })
         self.instances = loaded.map { item in
             var copy = item
+            copy.process = previousStates[item.id]?.process
             if let pending = pendingStates[item.id] {
                 copy.state = pending
             } else if let prev = previousStates[item.id] {
-                copy.state = prev
+                copy.state = prev.state
             }
             return copy
         }
@@ -139,19 +187,24 @@ public final class ManagerViewModel: ObservableObject {
     }
 
     public func refreshRuntime() async {
-        let snap = await monitor.poll(adbPath: settings.adbPath)
+        refreshID += 1
+        let ticket = refreshID
+        let snap = await monitor.poll(adbPath: runtime.adbPath)
+        guard ticket == refreshID, snap.valid, profileError == nil else { return }
         self.hostStats = snap.hostStats
 
         var updated = instances
         for idx in updated.indices {
             let avdId = updated[idx].config.avdId
-            if let proc = snap.runningByAvd[avdId] {
+            updated[idx].process = snap.runningByAvd[avdId]
+            if let proc = updated[idx].process {
                 let serial = "emulator-\(proc.port)"
                 let adbReady = snap.adbStates[serial] == "device"
                 let bootReady = snap.bootCompletedSerials.contains(serial)
                 // Clear starting pending state once process appears
-                if case .starting = pendingStates[avdId] {
+                if case .starting = pendingStates[avdId], operations[avdId] == nil {
                     pendingStates.removeValue(forKey: avdId)
+                    launches[avdId] = nil
                 }
                 if case .stopping = pendingStates[avdId] {
                     updated[idx].state = .stopping(port: proc.port)
@@ -176,9 +229,6 @@ public final class ManagerViewModel: ObservableObject {
                 }
             } else {
                 // Process not running
-                if case .stopping = pendingStates[avdId] {
-                    pendingStates.removeValue(forKey: avdId)
-                }
                 if let pending = pendingStates[avdId] {
                     updated[idx].state = pending
                 } else {
@@ -187,6 +237,39 @@ public final class ManagerViewModel: ObservableObject {
             }
         }
         self.instances = updated
+        players.reconcile(updated)
+        for instance in updated where instance.state.isRunning {
+            if let pid = opening.removeValue(forKey: instance.id), instance.state.pid == pid,
+               instance.nativeEndpoint != nil {
+                players.open(instance, adbPath: runtime.adbPath)
+            }
+        }
+    }
+
+    public func playerOpen(_ id: String) -> Bool { windowIDs.contains(id) }
+    public var backgroundCount: Int { max(0, hostStats.headlessCount - windowIDs.count) }
+
+    public func status(_ item: EmulatorInstance) -> String {
+        if item.readOnly { return "只读 · 未确认端口" }
+        if item.nativeEndpoint != nil {
+            if playerOpen(item.id), let status = windowStatus[item.id], status != "原生播放中" { return status }
+            if !item.state.bootCompleted { return "系统启动中" }
+            return playerOpen(item.id) ? "原生播放中" : "后台运行"
+        }
+        return item.state.statusLabel
+    }
+
+    public func openLauncher(_ url: URL) {
+        guard let id = ToolboxService.launcherID(url), instances.contains(where: { $0.id == id }) else { return }
+        Task {
+            await refreshRuntime()
+            guard let item = instances.first(where: { $0.id == id }), !item.readOnly else { return }
+            if item.nativeEndpoint != nil { openNativePlayer(item) }
+            else if item.state.isHeadless {
+                showToast("此实例已在后台运行，切换到 Qt 窗口需要手动重启", style: .warning)
+            } else if item.state.isRunning { focusInstance(item) }
+            else if !item.state.isBusy { startInstance(item, headless: false) }
+        }
     }
 
     // MARK: - Selection
@@ -211,105 +294,123 @@ public final class ManagerViewModel: ObservableObject {
     // MARK: - Instance Lifecycle
 
     public func startInstance(_ instance: EmulatorInstance, headless: Bool) {
-        guard !instance.state.isRunning, !instance.state.isBusy else { return }
-        let avdId = instance.config.avdId
-        pendingStates[avdId] = .starting(port: instance.profile.preferredPort, headless: headless)
-        applyPendingImmediately(avdId: avdId)
+        guard let item = instances.first(where: { $0.id == instance.id }), item.state == .stopped else { return }
+        launch(item, headless: headless, restart: false)
+    }
 
-        let activePorts = Set(instances.compactMap { $0.state.activePort })
-        let currentSettings = settings
+    private func launch(_ item: EmulatorInstance, headless: Bool, restart: Bool) {
+        let id = item.id
+        guard operations[id] == nil, !item.readOnly else { return }
+        let activePorts = Set(instances.filter { $0.id != id }.compactMap { $0.state.activePort })
+        let ticket = UUID()
+        operations[id] = ticket
+        pendingStates[id] = restart ? .stopping(port: item.effectivePort)
+            : .starting(port: item.profile.preferredPort, headless: headless)
+        applyPendingImmediately(avdId: id)
+        let current = settings
         Task {
             do {
-                let port = try await controller.start(
-                    instance: instance,
-                    headless: headless,
-                    settings: currentSettings,
-                    activePorts: activePorts
-                )
-                pendingStates[avdId] = .starting(port: port, headless: headless)
-                showToast(
-                    "\(instance.config.displayName) 正在\(headless ? "无窗口" : "")启动（端口 \(port)）",
-                    style: .info
-                )
-                // Auto-clear starting indicator if process fails to appear after 15s
-                Task {
-                    try? await Task.sleep(nanoseconds: 15_000_000_000)
-                    if case .starting = self.pendingStates[avdId] {
-                        self.pendingStates.removeValue(forKey: avdId)
-                        await self.refreshRuntime()
-                    }
+                let result: (port: Int, pid: Int32)
+                if restart {
+                    result = try await controller.switchDisplayMode(instance: item, toHeadless: headless, settings: current)
+                } else {
+                    result = try await controller.start(instance: item, headless: headless, settings: current,
+                                                        activePorts: activePorts)
+                }
+                operations[id] = nil
+                launches[id] = ticket
+                pendingStates[id] = .starting(port: result.port, headless: headless)
+                if !headless && current.nativePlayerEnabled && item.profile.useNativeWindow != false {
+                    opening[id] = result.pid
+                }
+                applyPendingImmediately(avdId: id)
+                showToast("\(item.config.displayName) 正在\(headless ? "后台" : "")启动（端口 \(result.port)）", style: .info)
+                await refreshRuntime()
+                try await Task.sleep(for: .seconds(15))
+                if case .starting(let port, _) = pendingStates[id], port == result.port,
+                   operations[id] == nil, launches[id] == ticket {
+                    launches[id] = nil
+                    pendingStates[id] = nil
+                    opening[id] = nil
+                    await refreshRuntime()
+                    showToast("\(item.config.displayName) 启动失败，请查看日志", style: .error)
                 }
             } catch {
-                pendingStates.removeValue(forKey: avdId)
+                operations[id] = nil
+                pendingStates[id] = nil
+                opening[id] = nil
                 await refreshRuntime()
-                showToast("启动失败：\(error.localizedDescription)", style: .error)
+                showToast("启动失败，\(error.localizedDescription)", style: .error)
             }
         }
     }
 
     public func stopInstance(_ instance: EmulatorInstance, force: Bool = false) {
-        let avdId = instance.config.avdId
-        let port = instance.state.activePort ?? instance.profile.preferredPort
-        let pid = instance.state.pid
-        pendingStates[avdId] = .stopping(port: port)
-        applyPendingImmediately(avdId: avdId)
-
-        let adbPath = settings.adbPath
+        let id = instance.id
+        guard instance.state.isRunning, !instance.readOnly, operations[id] == nil else { return }
+        operations[id] = UUID()
+        opening[id] = nil
+        pendingStates[id] = .stopping(port: instance.effectivePort)
+        applyPendingImmediately(avdId: id)
+        players.close(id)
+        let adbPath = runtime.adbPath
         Task {
-            await controller.stop(avdId: avdId, port: port, pid: pid, adbPath: adbPath, force: force)
-            pendingStates.removeValue(forKey: avdId)
+            do {
+                try await controller.stop(instance: instance, adbPath: adbPath, force: force)
+                showToast("已停止 \(instance.config.displayName)", style: .success)
+            } catch {
+                showToast(error.localizedDescription, style: .error)
+            }
+            operations[id] = nil
+            pendingStates[id] = nil
             await refreshRuntime()
-            showToast("已停止 \(instance.config.displayName)", style: .success)
         }
     }
 
     public func restartInstance(_ instance: EmulatorInstance) {
-        let headless = instance.state.isHeadless
-        switchDisplayMode(instance, toHeadless: headless)
+        let background = instance.nativeEndpoint == nil ? instance.state.isHeadless : !playerOpen(instance.id)
+        launch(instance, headless: background, restart: true)
     }
 
     public func switchDisplayMode(_ instance: EmulatorInstance, toHeadless: Bool) {
-        let avdId = instance.config.avdId
-        let port = instance.state.activePort ?? instance.profile.preferredPort
-        pendingStates[avdId] = .stopping(port: port)
-        applyPendingImmediately(avdId: avdId)
-
-        let currentSettings = settings
-        Task {
-            do {
-                let newPort = try await controller.switchDisplayMode(
-                    instance: instance,
-                    toHeadless: toHeadless,
-                    settings: currentSettings
-                )
-                pendingStates[avdId] = .starting(port: newPort, headless: toHeadless)
-                applyPendingImmediately(avdId: avdId)
-                showToast(
-                    "\(instance.config.displayName) 正在切换为\(toHeadless ? "无窗口" : "有窗口")模式（端口 \(newPort)）",
-                    style: .info
-                )
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
-                if case .starting = pendingStates[avdId] {
-                    pendingStates.removeValue(forKey: avdId)
-                }
-                await refreshRuntime()
-            } catch {
-                pendingStates.removeValue(forKey: avdId)
-                await refreshRuntime()
-                showToast("切换模式失败：\(error.localizedDescription)", style: .error)
-            }
+        if instance.nativeEndpoint != nil {
+            if toHeadless { players.close(instance.id) } else { openNativePlayer(instance) }
+            return
         }
+        launch(instance, headless: toHeadless, restart: true)
     }
 
     public func focusInstance(_ instance: EmulatorInstance) {
-        guard case .runningGUI(let pid, _, _, _, _, _) = instance.state else { return }
+        guard case .runningGUI(let pid, _, _, _, _, _) = instance.state,
+              let proc = instance.process, proc.pid == pid, ProcessMonitor.current(proc) else { return }
         controller.focusWindow(pid: pid)
     }
+
+    public func openNativePlayer(_ instance: EmulatorInstance) {
+        guard let endpoint = instance.nativeEndpoint, let proc = instance.process, ProcessMonitor.current(proc),
+              instances.first(where: { $0.id == instance.id })?.nativeEndpoint == endpoint else { return }
+        opening[instance.id] = nil
+        players.open(instance, adbPath: runtime.adbPath)
+    }
+
+    public var syncCandidates: [EmulatorInstance] {
+        selectedInstances.filter {
+            $0.nativeEndpoint != nil && playerOpen($0.id) && windowStatus[$0.id] == "原生播放中"
+        }
+    }
+
+    public func startSynchronization(from id: String) {
+        if !players.startSynchronization(sourceID: id) {
+            showToast("请勾选至少两台已连接的原生播放窗口", style: .warning)
+        }
+    }
+
+    public func stopSynchronization() { players.stopSynchronization() }
 
     // MARK: - Batch Operations
 
     public func batchStart(headless: Bool) {
-        let targets = selectedInstances.filter { !$0.state.isRunning && !$0.state.isBusy }
+        let targets = selectedInstances.filter { $0.state == .stopped }
         guard !targets.isEmpty else {
             showToast("请先勾选处于「已停止」状态的模拟器", style: .warning)
             return
@@ -343,7 +444,7 @@ public final class ManagerViewModel: ObservableObject {
 
     public func batchStop(onlySelected: Bool = true) {
         let source = onlySelected ? selectedInstances : instances
-        let targets = source.filter { $0.state.isRunning }
+        let targets = source.filter { $0.state.isRunning && !$0.readOnly }
         guard !targets.isEmpty else {
             showToast("没有可停止的运行中模拟器", style: .warning)
             return
@@ -355,12 +456,12 @@ public final class ManagerViewModel: ObservableObject {
 
     public func arrangeWindows() {
         Task {
-            let outcome = await arranger.arrangeWindows(instances: instances, settings: settings)
+            let outcome = await arranger.arrangeWindows(instances: instances, settings: settings, nativeWindows: players.visibleWindows)
             switch outcome {
             case .arrangedLive(let count):
                 showToast("已将 \(count) 个模拟器窗口按宫格排列", style: .success)
             case .needsAccessibilityPermission(let updated):
-                showToast("请先在系统设置中授予「DroidDeck」辅助功能权限（已预设 \(updated) 台启动坐标）", style: .warning)
+                showToast("排列外部窗口需要辅助功能权限，已预设 \(updated) 台启动坐标", style: .warning)
             case .noVisibleWindows(let updated):
                 showToast("当前无带窗口运行中的模拟器，已为 \(updated) 台写入宫格默认坐标", style: .info)
             }
@@ -375,6 +476,7 @@ public final class ManagerViewModel: ObservableObject {
             config: config,
             profile: profile,
             sdkRoot: settings.sdkRoot,
+            additionalImageRoots: [runtime.managedImagesRoot],
             store: &mutableStore
         )
         store = mutableStore
@@ -423,8 +525,79 @@ public final class ManagerViewModel: ObservableObject {
         try avdStore.savePersistedStore(mutableStore)
         store = mutableStore
         settings = newSettings
-        systemImages = avdStore.discoverSystemImages(sdkRoot: settings.sdkRoot)
+        runtime = EngineRuntimeResolver.resolve(settings: settings)
+        let imgRoots = EngineRuntimeResolver.imageSearchRoots(settings: settings, managedImagesRoot: runtime.managedImagesRoot)
+        systemImages = avdStore.discoverSystemImages(in: imgRoots)
         showToast("全局设置已保存", style: .success)
+    }
+
+    // MARK: - Google Official System Image Center
+
+    public func isImageInstalled(_ remote: RemoteSystemImage) -> Bool {
+        systemImages.contains { $0.relativePath == remote.relativePath }
+    }
+
+    public func loadImageCatalog(force: Bool = false) {
+        if !force, !remoteImages.isEmpty { return }
+        guard !isLoadingCatalog else { return }
+        isLoadingCatalog = true
+        catalogError = nil
+        Task {
+            do {
+                let items = try await imageInstaller.fetchCatalog()
+                remoteImages = items
+                isLoadingCatalog = false
+            } catch {
+                catalogError = error.localizedDescription
+                isLoadingCatalog = false
+            }
+        }
+    }
+
+    public func downloadSystemImage(_ image: RemoteSystemImage) {
+        guard imageDownload == nil else {
+            showToast("当前有镜像正在下载，请稍候或先取消", style: .warning)
+            return
+        }
+        let destRoot = EngineRuntimeResolver.preferredDownloadSDKRoot(
+            settings: settings,
+            managedImagesRoot: runtime.managedImagesRoot
+        )
+        imageDownload = ImageDownloadProgress(
+            packagePath: image.packagePath,
+            stage: "准备下载 \(image.displayName)...",
+            fraction: 0.01,
+            downloadedBytes: 0,
+            totalBytes: image.sizeBytes
+        )
+        imageDownloadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.imageInstaller.install(image: image, intoSDKRoot: destRoot) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.imageDownload = progress
+                    }
+                }
+                self.imageDownload = nil
+                self.imageDownloadTask = nil
+                self.reloadFromDisk()
+                self.showToast("镜像安装完成：\(image.displayName)", style: .success)
+            } catch is CancellationError {
+                self.imageDownload = nil
+                self.imageDownloadTask = nil
+                self.showToast("已取消镜像下载", style: .info)
+            } catch {
+                self.imageDownload = nil
+                self.imageDownloadTask = nil
+                self.showToast(error.localizedDescription, style: .error)
+            }
+        }
+    }
+
+    public func cancelImageDownload() {
+        imageDownloadTask?.cancel()
+        imageDownloadTask = nil
+        imageDownload = nil
     }
 
     public func confirmDelete(_ instance: EmulatorInstance) {
@@ -433,7 +606,7 @@ public final class ManagerViewModel: ObservableObject {
             try avdStore.deleteAVD(
                 avdId: instance.config.avdId,
                 avdDirPath: instance.avdDirPath,
-                isRunning: instance.state.isRunning,
+                isRunning: instance.state.isRunning || instance.state.isBusy,
                 store: &mutableStore
             )
             store = mutableStore
@@ -447,7 +620,7 @@ public final class ManagerViewModel: ObservableObject {
     }
 
     public func cleanLocks(for instance: EmulatorInstance) {
-        guard !instance.state.isRunning else {
+        guard !instance.state.isRunning, !instance.state.isBusy else {
             showToast("运行中的模拟器无法清理锁文件", style: .warning)
             return
         }
@@ -464,7 +637,7 @@ public final class ManagerViewModel: ObservableObject {
             targets = [specificTarget]
         } else {
             let selectedRunning = selectedInstances.filter { $0.state.isRunning }
-            targets = selectedRunning.isEmpty ? instances.filter { $0.state.isRunning } : selectedRunning
+            targets = selectedIds.isEmpty ? instances.filter { $0.state.isRunning } : selectedRunning
         }
 
         guard !targets.isEmpty else {
@@ -493,7 +666,7 @@ public final class ManagerViewModel: ObservableObject {
             targets = [specificTarget]
         } else {
             let selectedRunning = selectedInstances.filter { $0.state.isRunning }
-            targets = selectedRunning.isEmpty ? instances.filter { $0.state.isRunning } : selectedRunning
+            targets = selectedIds.isEmpty ? instances.filter { $0.state.isRunning } : selectedRunning
         }
         guard !targets.isEmpty else {
             showToast("请先启动至少一台模拟器再拖入 APK", style: .warning)
@@ -505,7 +678,7 @@ public final class ManagerViewModel: ObservableObject {
     private func installAPK(url: URL, targets: [EmulatorInstance]) {
         isWorking = true
         showToast("正在向 \(targets.count) 台模拟器安装 \(url.lastPathComponent)...", style: .info)
-        let adbPath = settings.adbPath
+        let adbPath = runtime.adbPath
         Task {
             let results = await toolbox.installAPK(apkURL: url, targets: targets, adbPath: adbPath)
             isWorking = false
@@ -520,12 +693,18 @@ public final class ManagerViewModel: ObservableObject {
     }
 
     public func openADBTerminal(for instance: EmulatorInstance) {
-        guard let serial = instance.state.adbSerial else {
+        guard let serial = instance.state.adbSerial, instance.state.isRunning else {
             showToast("模拟器未运行", style: .warning)
             return
         }
-        let adbPath = settings.adbPath
+        let adbPath = runtime.adbPath
         Task {
+            guard let process = instance.process, process.pid == instance.state.pid,
+                  process.port == instance.state.activePort, process.avdId == instance.id,
+                  await ProcessMonitor.matchesGuest(process, adbPath: adbPath) else {
+                showToast("无法核对 ADB 目标", style: .warning)
+                return
+            }
             await toolbox.openADBTerminal(serial: serial, adbPath: adbPath)
         }
     }

@@ -22,8 +22,8 @@ struct DroidDeckCoreTests {
         let confURL = dir.appendingPathComponent("AVD.conf")
       
         let initialConfig = """
-        AvdId = LR_Android71
-        avd.ini.displayname = LR Android 7.1.1
+        AvdId = Sample_GUI
+        avd.ini.displayname = Sample Android Device
         hw.cpu.ncore = 2
         hw.ramSize = 2048
         hw.lcd.width = 720
@@ -58,7 +58,7 @@ struct DroidDeckCoreTests {
             configURL: configURL,
             avdConfURL: confURL
         )
-        #expect(parsed.avdId == "LR_Android71")
+        #expect(parsed.avdId == "Sample_GUI")
         #expect(parsed.ramMB == 4096)
         #expect(parsed.cpuCores == 4)
         #expect(parsed.enforceKeycodeForwarding == true)
@@ -73,20 +73,22 @@ struct DroidDeckCoreTests {
     @Test("ps 进程解析精准区分有窗口与无窗口 headless 实例")
     func parseQemuProcessesDistinguishesGUIAndHeadless() {
         let samplePS = """
-        63003 24778 194576 3.5 /Users/try/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd LR_1G_Android71 -port 5556 -ramdisk /Users/try/Library/Android/sdk/LR71-root.img -no-window
-        70001     1 512000 12.4 /Users/try/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd LR_Android71 -gpu host -no-audio
+        63003 24778 194576 3.5 /Users/try/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd Sample_Headless -port 5556 -no-window
+        70001     1 512000 12.4 /Users/try/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd Sample_GUI -port 5554 -gpu host -no-audio
         70002     1 120000 1.0 /usr/bin/some-other-process --port 5558
+        70003     1 120000 1.0 /Users/try/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64 -avd MissingPort
         """
         let procs = ProcessMonitor.parseQemuProcesses(from: samplePS)
-        #expect(procs.count == 2)
+        #expect(procs.count == 3)
+        #expect(procs.first { $0.avdId == "MissingPort" }?.port == 0)
 
-        let headless = procs.first { $0.avdId == "LR_1G_Android71" }
+        let headless = procs.first { $0.avdId == "Sample_Headless" }
         #expect(headless?.pid == 63003)
         #expect(headless?.port == 5556)
         #expect(headless?.isHeadless == true)
         #expect(headless?.rssMB == 190)
 
-        let gui = procs.first { $0.avdId == "LR_Android71" }
+        let gui = procs.first { $0.avdId == "Sample_GUI" }
         #expect(gui?.pid == 70001)
         #expect(gui?.port == 5554)
         #expect(gui?.isHeadless == false)
@@ -172,7 +174,7 @@ struct DroidDeckCoreTests {
         #expect(!FileManager.default.fileExists(atPath: cloneDir.appendingPathComponent("hardware-qemu.ini.lock").path))
         #expect(!FileManager.default.fileExists(atPath: cloneDir.appendingPathComponent("multiinstance.lock").path))
 
-        let loaded = avdStore.loadInstances(store: &persisted)
+        let loaded = try avdStore.loadInstances(store: &persisted)
         #expect(loaded.count == 2)
         let clonedInst = try #require(loaded.first { $0.id == "Test_Clone" })
         #expect(clonedInst.config.displayName == "测试克隆体")
@@ -182,7 +184,7 @@ struct DroidDeckCoreTests {
         #expect(avdStore.cleanStaleLocks(avdDirPath: baseDir.path) == 2)
         try avdStore.deleteAVD(avdId: "Test_Clone", avdDirPath: cloneDir.path, isRunning: false, store: &persisted)
         #expect(!FileManager.default.fileExists(atPath: cloneDir.path))
-        #expect(avdStore.loadInstances(store: &persisted).count == 1)
+        #expect(try avdStore.loadInstances(store: &persisted).count == 1)
     }
 
     @Test("宫格窗口坐标计算")

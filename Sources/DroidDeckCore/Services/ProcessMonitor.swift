@@ -1,6 +1,7 @@
 import Foundation
 
 public struct ProcessSnapshot: Sendable {
+    public let valid: Bool
     public let runningByAvd: [String: RunningProcessInfo]
     public let adbStates: [String: String] // serial -> "device" / "offline"
     public let bootCompletedSerials: Set<String>
@@ -13,7 +14,7 @@ public final class ProcessMonitor: Sendable {
     public func poll(adbPath: String) async -> ProcessSnapshot {
         async let psResult = ShellRunner.run(
             executable: "/bin/ps",
-            arguments: ["-axo", "pid=,ppid=,rss=,%cpu=,command="],
+            arguments: ["-axww", "-o", "pid=,ppid=,rss=,%cpu=,command="],
             timeoutSeconds: 5
         )
         async let adbResult = ShellRunner.run(
@@ -22,10 +23,11 @@ public final class ProcessMonitor: Sendable {
             timeoutSeconds: 5
         )
 
-        let psOut = await psResult.stdout
+        let ps = await psResult
+        let psOut = ps.stdout
         let adbOut = await adbResult.stdout
 
-        let processes = Self.parseQemuProcesses(from: psOut)
+        let processes = Self.parseQemuProcesses(from: psOut).filter { Self.isEmulator($0.pid) }
         let adbStates = Self.parseADBDevices(from: adbOut)
 
         var runningByAvd: [String: RunningProcessInfo] = [:]
@@ -33,8 +35,15 @@ public final class ProcessMonitor: Sendable {
         var headlessCount = 0
         var totalMemMB = 0
 
+        let counts = Dictionary(grouping: processes, by: \.avdId)
         for proc in processes {
-            runningByAvd[proc.avdId] = proc
+            if counts[proc.avdId]?.count == 1 {
+                runningByAvd[proc.avdId] = proc
+            } else {
+                runningByAvd[proc.avdId] = RunningProcessInfo(pid: proc.pid, ppid: proc.ppid,
+                    avdId: proc.avdId, port: 0, isHeadless: proc.isHeadless, rssMB: proc.rssMB,
+                    cpuPercent: proc.cpuPercent, commandLine: proc.commandLine)
+            }
             totalMemMB += proc.rssMB
             if proc.isHeadless {
                 headlessCount += 1
@@ -43,9 +52,12 @@ public final class ProcessMonitor: Sendable {
             }
         }
 
+        await LaunchPorts.shared.observed(runningByAvd)
+
         // Check sys.boot_completed concurrently for online emulator serials
         var bootCompleted = Set<String>()
         let activeSerials = processes.compactMap { proc -> String? in
+            guard proc.port > 0 else { return nil }
             let serial = "emulator-\(proc.port)"
             return adbStates[serial] == "device" ? serial : nil
         }
@@ -77,6 +89,7 @@ public final class ProcessMonitor: Sendable {
         )
 
         return ProcessSnapshot(
+            valid: ps.succeeded && !psOut.isEmpty,
             runningByAvd: runningByAvd,
             adbStates: adbStates,
             bootCompletedSerials: bootCompleted,
@@ -100,8 +113,11 @@ public final class ProcessMonitor: Sendable {
                 continue
             }
             let command = String(parts[4])
-            guard let avdId = extractFlagValue("-avd", from: command) else { continue }
-            let port = extractFlagValue("-port", from: command).flatMap(Int.init) ?? 5554
+            guard command.range(of: #"^(?:/[^\n]*?/)?qemu-system-[^\s]+\s"#, options: .regularExpression) != nil,
+                  let avdId = extractFlagValue("-avd", from: command) else { continue }
+            // A portless process still owns its AVD. Keep it visible but read-only.
+            let parsed = extractFlagValue("-port", from: command).flatMap(Int.init) ?? 0
+            let port = (1...65534).contains(parsed) ? parsed : 0
             let isHeadless = command.contains("qemu-system-aarch64-headless")
                 || command.contains("qemu-system-x86_64-headless")
                 || hasStandaloneFlag("-no-window", in: command)
@@ -118,6 +134,29 @@ public final class ProcessMonitor: Sendable {
             ))
         }
         return results
+    }
+
+    private static func isEmulator(_ pid: Int32) -> Bool {
+        var path = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
+        return URL(fileURLWithPath: String(cString: path)).lastPathComponent.hasPrefix("qemu-system-")
+    }
+
+    public static func current(_ process: RunningProcessInfo) -> Bool {
+        guard process.port > 0, let started = process.started else { return false }
+        return isEmulator(process.pid) && RunningProcessInfo.startTime(process.pid) == started
+    }
+
+    public static func matchesGuest(_ process: RunningProcessInfo, adbPath: String) async -> Bool {
+        guard current(process) else { return false }
+        let listener = await ShellRunner.run(executable: "/usr/sbin/lsof", arguments:
+            ["-nP", "-a", "-p", "\(process.pid)", "-iTCP:\(process.port + 1)", "-sTCP:LISTEN", "-Fn"], timeoutSeconds: 3)
+        guard listener.succeeded else { return false }
+        let result = await ShellRunner.run(executable: adbPath,
+            arguments: ["-s", "emulator-\(process.port)", "shell", "getprop", "ro.kernel.qemu.avd_name"],
+            timeoutSeconds: 3)
+        return result.succeeded && result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == process.avdId
+            && current(process)
     }
 
     public static func parseADBDevices(from adbOutput: String) -> [String: String] {

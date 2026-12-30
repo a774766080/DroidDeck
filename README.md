@@ -1,30 +1,29 @@
 # DroidDeck
 
-原生 macOS（Apple Silicon）安卓多开管理器。下一步将为 Android Emulator 增加原生播放窗口，优先支持 Android 7.1.1（API 25）ARM64 实例。
+原生 macOS（Apple Silicon）安卓模拟器，集成了**多开管理控制台、自绘原生播放窗口、多开手势同步、可视化键鼠映射、内置精简模拟器引擎**与 **Google 官方系统镜像在线下载中心**，优先支持 Android 7.1.1（API 25）ARM64，并可按需扩展多版本 ARM64 镜像。
 
-当前管理器使用 **Swift、SwiftUI 和 AppKit**，无第三方 Swift 包。可使用 Command Line Tools 编译，运行模拟器需要本机 Android SDK。
-
----
-
-## 当前已实现功能（v1.0 多开管理版）
-
-- **原生独立窗口 + 顶部菜单栏常驻**：关闭主窗口后自动驻留菜单栏，随时一键唤起；退出多开器默认保留运行中的模拟器进程。
-- **自动接管本地 AVD**：无缝扫描 `~/.android/avd/`，自动识别端口、Root Ramdisk、键位转发与自启 App 配置。
-- **全生命周期控制**：启动、无窗口启动（`-no-window`）、优雅/强制停止、重启、窗口置顶。当前切换有窗口与无窗口模式会重启实例。
-- **新建与 APFS 秒级克隆**：不依赖 `avdmanager`，直接创建标准 AVD；利用 macOS APFS 写时复制（`cp -c`）秒级克隆现有模拟器，几乎不额外占用硬盘，自动剔除锁文件与运行期文件。
-- **完整参数编辑器**：修改名称、备注、固定偶数端口、CPU 核数、内存、分辨率/DPI、GPU 渲染模式、自定义 Root Ramdisk、启动后自启包名、键位转发、额外 CLI 参数等。
-- **批量操作与窗口排版**：勾选批量启动（带防卡顿启动间隔）、批量无窗口启动、批量停止、一键宫格排列窗口。
-- **实用工具箱**：拖拽 `.apk` 到窗口或单行即可并发安装、一键打开 ADB 终端、实时日志查看器、一键生成支持 Headless 检测切换的独立 `.app` 图标、残留锁文件清理。
+全程基于 **Swift、SwiftUI 与 AppKit**（零第三方 Swift 依赖，仅需 Apple Command Line Tools 即可编译，无需安装 Xcode）。
 
 ---
 
-## 开发路线
+## 核心特性
 
-开发从[分步开发计划与验收清单](docs/DEVELOPMENT_PLAN.md)开始。模块边界、状态模型和协议依据见[架构与路线图](docs/ARCHITECTURE_AND_ROADMAP.md)。
+### 1. 商业级「开箱即用」运行时架构
+- **内置精简引擎 + ADB**：通过 `scripts/prepare-runtime.sh` 与 `scripts/build-app.sh` 将精简版 Google Android Emulator（arm64 headless，移除 Qt 与无关架构体积减半至 ~598 MB）及 `adb` 直接打包进 `DroidDeck.app/Contents/Resources/Runtime/`，完整保留 Google 官方签名与 `com.apple.security.hypervisor` 硬件加速权限。
+- **引擎抽象层**：`EngineRuntimeResolver` 优先使用内置引擎、无内置时自动回退外部 Android SDK，并为后续替换为**自研安卓引擎**预留清晰边界。
+- **本地优先 + Google 官方镜像中心**：自动复用本机已有系统镜像（`~/Library/Android/sdk/system-images/` 或 `~/Library/Application Support/DroidDeck/SDK/system-images/`）；缺失时在应用内打开 **「系统镜像管理」** 一键从 Google 官方仓库拉取（支持 Android 7.1.1 推荐镜像 294 MB 及 Android 9/11/13/14），内置进度条、SHA-1 校验与原生解压。
 
-1. **验证核心链路**。用隔离的 API 25 实例验证鉴权、画面、输入和重新连接。
-2. **交付原生播放窗口**。先实现关窗保活、重新打开和基本操作，再完成多窗口排版、中文粘贴、工具栏与性能验证。
-3. **扩展与分发**。多开同步、键鼠映射、定位和代理单独迭代。优先复用本机 SDK，内置运行时需先核验各组件的分发许可。
+### 2. 自绘原生播放窗口与右侧工具栏
+- 零第三方依赖自研 Swift HTTP/2（`h2c`）+ HPACK + Protobuf 客户端直连本机鉴权 gRPC 端点，支持 MMAP 共享内存零拷贝帧传输。
+- 深炭黑沉浸式播放窗口 + 仿 MuMu / 雷电风格右侧垂直工具栏（键鼠映射、手势同步、屏幕旋转、原图截图、剪贴板粘贴/复制、音量调节、返回/主页/最近任务/电源）。
+- **关窗保活、随时秒开**：关闭播放窗口仅释放画面与输入流，模拟器实例在后台无中断继续运行，点击「打开画面」瞬间恢复。
+
+### 3. 多开管理、手势同步与键鼠映射
+- **现代化工作站界面**：左侧分类导航 + 右侧列表/卡片网格双视图，支持深色 / 浅色 / 跟随系统外观切换，顶部菜单栏常驻控制，底部实时显示宿主机资源占用。
+- **新建与 APFS 秒级克隆**：不依赖 `avdmanager`，直接创建标准 AVD；利用 macOS APFS 写时复制（`cp -c`）秒级克隆现有设备，自动剔除锁文件与运行期缓存。
+- **多开手势同步**：勾选至少两台已连接的原生播放窗口并选定主控，主控窗口的左键点击与拖动按分辨率比例实时广播到所有勾选副窗口，修改勾选或失焦自动安全释放触点。
+- **可视化键鼠映射编辑器**：按模拟器与前台 Android 应用隔离保存配置，预览画布支持实时拖拽发光键位标点、WASD 虚拟摇杆半径圈与 0–15 Hz 连点速率设置。
+- **实用工具箱**：拖放 `.apk` 到窗口或单设备卡片即可并发安装、一键宫格排列、打开 ADB 终端、实时日志查看器、生成独立桌面/应用启动图标（`droiddeck://` URL Scheme）。
 
 ---
 
@@ -32,59 +31,76 @@
 
 ```text
 DroidDeck/
-├── Package.swift                             # SwiftPM 工程定义（macOS 14+）
-├── Makefile                                  # 常用快捷命令（test / build / install）
+├── Package.swift                                 # SwiftPM 工程定义（macOS 14+）
+├── Makefile                                      # 快捷命令（runtime / test / build / install）
+├── Runtime/
+│   └── README.md                                 # 内置精简引擎说明（二进制不入 Git）
 ├── scripts/
-│   └── build-app.sh                          # Release 编译、图标生成、签名与安装脚本
+│   ├── prepare-runtime.sh                        # 裁剪并准备内置 Google Emulator + ADB Runtime
+│   ├── build-app.sh                              # Release 编译、图标生成、嵌入 Runtime 与签名安装
+│   ├── probe-emulator                            # 兼容性静态/真机探针
+│   └── release-audit                             # 发布审计脚本
 ├── docs/
-│   ├── ARCHITECTURE_AND_ROADMAP.md           # 架构决策、状态模型与协议依据
-│   └── DEVELOPMENT_PLAN.md                  # 开发顺序、验收标准与回退方案
+│   ├── ARCHITECTURE_AND_ROADMAP.md               # 架构决策、内置运行时分层与自研引擎路线
+│   ├── DEVELOPMENT_PLAN.md                       # 分步开发计划与验收清单
+│   ├── compatibility.md                          # 协议与环境兼容性说明
+│   ├── THIRD_PARTY_NOTICES.md                    # 第三方组件与许可声明
+│   └── release-audit.md                          # 发布审计记录
 ├── Sources/
-│   ├── DroidDeckCore/                        # 核心业务库（无 UI 依赖，可独立单测）
+│   ├── DroidDeckCore/                            # 核心业务库（无 UI 依赖，可独立单测）
+│   │   ├── GRPC/                                 # 纯 Swift HTTP/2 + HPACK + Protobuf + gRPC 传输层
 │   │   ├── Models/
-│   │   │   └── EmulatorModels.swift          # AVD 配置、Profile、运行态与全局设置
+│   │   │   └── EmulatorModels.swift              # AVD 配置、Profile、运行态与全局设置
 │   │   └── Services/
-│   │       ├── AVDStore.swift                # AVD 扫描、新建、APFS 克隆、INI 读写
-│   │       ├── ProcessMonitor.swift          # ps + adb 异步轮询监控
-│   │       ├── EmulatorController.swift      # 启动/停止/Headless 切换/置顶控制
-│   │       ├── WindowArranger.swift          # 宫格窗口坐标计算与排版
-│   │       ├── ToolboxService.swift          # APK 安装、ADB 终端、日志、独立图标生成
-│   │       └── ShellRunner.swift             # 异步子进程与会话脱离启动器
-│   └── DroidDeck/                            # macOS SwiftUI 应用层
-│       ├── DroidDeckApp.swift                # App 入口（主窗口 + MenuBarExtra）
+│   │       ├── EngineRuntime.swift               # 引擎运行时抽象（内置优先 / 外部 SDK / 自研预留）
+│   │       ├── SystemImageInstaller.swift        # Google 官方 sys-img2-3.xml 拉取、SHA-1 校验与解压
+│   │       ├── SDKEnvironment.swift              # 运行环境与镜像完整性检查
+│   │       ├── AVDStore.swift                    # AVD 扫描、新建、APFS 克隆与 INI 读写
+│   │       ├── ProfileStore.swift                # 配置版本管理与安全迁移
+│   │       ├── LaunchPorts.swift                 # 控制台 / ADB / gRPC 端口并发预留池
+│   │       ├── ProcessMonitor.swift              # ps + adb 异步轮询与进程归属校验
+│   │       ├── EmulatorController.swift          # 生命周期控制与参数校验
+│   │       ├── NativePlayerWindow.swift          # 原生播放窗口、右侧工具栏与同步协调器
+│   │       ├── PlayerInput.swift                 # 触控、捏合、滚轮与有序输入队列
+│   │       ├── KeyMapping.swift                  # 键鼠映射路由、存储与可视化编辑器
+│   │       ├── MultiInstanceSynchronizer.swift   # 多开手势同步器
+│   │       ├── WindowArranger.swift              # 宫格排列坐标计算与窗口排版
+│   │       ├── ToolboxService.swift              # APK 安装、ADB 终端、日志与独立启动器生成
+│   │       └── ShellRunner.swift                 # 异步子进程与脱离会话启动器
+│   └── DroidDeck/                                # macOS SwiftUI 应用层
+│       ├── DroidDeckApp.swift                    # App 入口（主窗口、主题同步与 MenuBarExtra）
 │       ├── ViewModels/
-│       │   └── ManagerViewModel.swift        # 全局状态协调器
+│       │   └── ManagerViewModel.swift            # 全局状态协调器与镜像下载状态管理
 │       └── Views/
-│           ├── MainWindowView.swift          # 多开管理主界面与拖拽安装
-│           ├── Sheets.swift                  # 新建/克隆/设置/日志/全局配置弹窗
-│           └── MenuBarView.swift             # 顶部菜单栏快捷面板
+│           ├── DeckTheme.swift                   # 统一视觉设计系统与组件
+│           ├── MainWindowView.swift              # 侧边栏 + 列表/网格双视图主窗口
+│           ├── Sheets.swift                      # 新建/克隆、镜像中心、参数设置、日志等弹窗
+│           └── MenuBarView.swift                 # 顶部菜单栏快捷面板
 └── Tests/
-    └── DroidDeckTests/
-        └── DroidDeckCoreTests.swift          # Swift Testing 核心单元测试
+    └── DroidDeckTests/                           # 57 项 Swift Testing 单元测试（11 个套件）
 ```
 
 ---
 
 ## 环境要求
 
-- macOS 14.0+（Apple Silicon 推荐）
-- Apple Command Line Tools（Swift 5.10 / 6.x，**无需安装 Xcode**）
-- 本机 Android SDK（默认路径 `~/Library/Android/sdk`，需包含 `emulator`、`platform-tools/adb` 与至少一个系统镜像如 `system-images/android-25/default/arm64-v8a`）
+- **运行成品 App（`/Applications/DroidDeck.app`）**：Apple Silicon Mac（M1/M2/M3/M4）+ macOS 14.0+。内置模拟器引擎与 ADB，首次打开按需下载系统镜像即可使用。
+- **源码编译开发**：Apple Command Line Tools（Swift 5.10 / 6.x，**无需安装 Xcode**）；本地准备内置运行时需已有 Android SDK 中的 `emulator` 与 `platform-tools/adb`。
 
 ---
 
 ## 快速开始
 
 ```zsh
-# 运行单元测试
+# 1. 从本机 Android SDK 裁剪准备内置引擎到 ./Runtime/（仅需一次）
+make runtime
+
+# 2. 运行全部单元测试（57 项）
 make test
 
-# Debug 编译
-make build
-
-# Release 编译、生成图标、本地签名并安装到 /Applications/DroidDeck.app
+# 3. Release 编译、生成应用图标、嵌入内置引擎并安装到 /Applications/DroidDeck.app
 make install
 
-# 打开应用
+# 4. 启动应用
 make run
 ```

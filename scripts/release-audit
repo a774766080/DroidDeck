@@ -1,0 +1,112 @@
+#!/bin/zsh
+set -euo pipefail
+setopt NULL_GLOB
+
+app="/Applications/DroidDeck.app"
+report=""
+json=0
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/release-audit [--app PATH] [--report PATH] [--json]
+
+Checks an assembled DroidDeck.app without changing the installed app. The
+audit validates the bundle, executable architecture, plist, signature and
+that an Android SDK was not accidentally bundled for redistribution.
+EOF
+}
+while (( $# )); do
+  case "$1" in
+    --app) app="$2"; shift ;;
+    --report) report="$2"; shift ;;
+    --json) json=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) print -u2 "release-audit: unknown option $1"; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+failures=()
+checks=()
+check() {
+  local name="$1"; shift
+  if "$@"; then checks+=("PASS|$name")
+  else checks+=("FAIL|$name"); failures+=("$name")
+  fi
+}
+has_file() { [[ -f "$1" ]]; }
+has_dir() { [[ -d "$1" ]]; }
+bundle_ok() { [[ -d "$app" && "$app" == *.app ]]; }
+plist_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Contents/Info.plist" >/dev/null 2>&1; }
+valid_plist() {
+  plist_value CFBundleIdentifier &&
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" == "com.droiddeck.app" ]] &&
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" == "DroidDeck" ]]
+}
+valid_executable() {
+  local bin="$app/Contents/MacOS/DroidDeck"
+  [[ -x "$bin" ]] && file "$bin" | grep -Eq 'Mach-O.*(arm64|universal|x86_64)'
+}
+valid_signature() { codesign --verify --deep --strict "$app" >/dev/null 2>&1; }
+no_sdk_bundle() {
+  ! find "$app/Contents" -type d \( -name sdk -o -name emulator -o -name platform-tools \) -print -quit | grep -q .
+}
+no_unexpected_writable_payload() {
+  local bad
+  bad=$(find "$app/Contents" -type f -perm -002 -print -quit)
+  [[ -z "$bad" ]]
+}
+
+if ! bundle_ok; then print -u2 "release-audit: app bundle not found: $app"; exit 2; fi
+check "bundle structure" bundle_ok
+check "Info.plist identity" valid_plist
+check "native executable" valid_executable
+check "code signature" valid_signature
+check "SDK is not bundled" no_sdk_bundle
+check "bundle payload is not world-writable" no_unexpected_writable_payload
+
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || print unknown)
+timestamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+if (( json )); then
+  printf '{"app":"%s","version":"%s","timestamp":"%s","passed":%s,"checks":[' \
+    "${app//\\/\\\\}" "${version//\"/\\\"}" "$timestamp" "$([[ ${#failures} -eq 0 ]] && print true || print false)"
+  local first=1 entry resultStatus name
+  for entry in "${checks[@]}"; do
+    resultStatus="${entry%%|*}"; name="${entry#*|}"
+    (( first )) || printf ','
+    first=0
+    printf '{"status":"%s","name":"%s"}' "$resultStatus" "$name"
+  done
+  print ']}'
+else
+  print "DroidDeck release audit"
+  print "App: $app"
+  print "Version: $version"
+  print "UTC: $timestamp"
+  print
+  for entry in "${checks[@]}"; do
+    resultStatus="${entry%%|*}"; name="${entry#*|}"
+    print "[$resultStatus] $name"
+  done
+  if (( ${#failures} )); then print "\nFAILED: ${failures[*]}"; else print "\nAUDIT PASS"; fi
+fi
+
+if [[ -n "$report" ]]; then
+  mkdir -p "${report:h}"
+  {
+    print "# DroidDeck release audit"
+    print
+    print -- "- App: $app"
+    print -- "- Version: $version"
+    print -- "- UTC: $timestamp"
+    print
+    print '| Check | Result |'
+    print '| --- | --- |'
+    for entry in "${checks[@]}"; do
+      print "| ${entry#*|} | ${entry%%|*} |"
+    done
+    print
+    (( ${#failures} )) && print "Result: **FAIL**" || print "Result: **PASS**"
+  } >| "$report"
+fi
+(( ${#failures} == 0 ))

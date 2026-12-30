@@ -44,7 +44,8 @@ public final class WindowArranger: Sendable {
         screenHeight: Int,
         columns: Int,
         preferredWidth: Int,
-        gap: Int
+        gap: Int,
+        chromeHeight: Int = 38
     ) -> [GridWindowFrame] {
         guard !items.isEmpty else { return [] }
         let safeCols = max(1, min(columns, items.count))
@@ -60,11 +61,11 @@ public final class WindowArranger: Sendable {
 
             let aspect = Double(max(1, item.lcdHeight)) / Double(max(1, item.lcdWidth))
             var targetW = min(preferredWidth, maxCellWidth)
-            var targetH = Int((Double(targetW) * aspect).rounded()) + 38 // title bar allowance
+            var targetH = Int((Double(targetW) * aspect).rounded()) + chromeHeight
 
             if targetH > maxCellHeight {
                 targetH = maxCellHeight
-                targetW = max(220, Int((Double(max(100, targetH - 38)) / aspect).rounded()))
+                targetW = max(220, Int((Double(max(100, targetH - chromeHeight)) / aspect).rounded()))
             }
 
             let cellX = screenOriginX + gap + col * (maxCellWidth + gap)
@@ -85,26 +86,29 @@ public final class WindowArranger: Sendable {
     @MainActor
     public func arrangeWindows(
         instances: [EmulatorInstance],
-        settings: GlobalSettings
+        settings: GlobalSettings,
+        nativeWindows: [String: NSWindow] = [:]
     ) async -> WindowArrangeOutcome {
         let screen = NSScreen.main ?? NSScreen.screens.first
         let fullFrame = screen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let visibleFrame = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 875)
 
         // Convert AppKit bottom-left origin to top-left origin used by AppleScript / AX / emulator-user.ini
-        let topBarHeight = Int(max(24, fullFrame.maxY - visibleFrame.maxY))
+        let topBarHeight = Int((NSScreen.screens.first?.frame.maxY ?? fullFrame.maxY) - visibleFrame.maxY)
         let originX = Int(visibleFrame.minX)
         let screenW = Int(visibleFrame.width)
         let screenH = Int(visibleFrame.height)
 
         let guiRunning = instances.filter {
-            if case .runningGUI = $0.state { return true }
+            if nativeWindows[$0.id] != nil { return true }
+            if case .runningGUI = $0.state { return !$0.readOnly }
             return false
         }
 
-        // Persist tidy coordinates to emulator-user.ini for all instances so next launch starts neatly too
+        let defaults = instances.filter { $0.nativeEndpoint == nil && $0.profile.useNativeWindow != true && !$0.readOnly }
+        // Only Qt reads emulator-user.ini.
         let allFrames = Self.computeGridFrames(
-            items: instances.map { ($0.config.avdId, $0.state.pid, $0.config.lcdWidth, $0.config.lcdHeight) },
+            items: defaults.map { ($0.config.avdId, $0.state.pid, $0.config.lcdWidth, $0.config.lcdHeight) },
             screenOriginX: originX,
             screenTopY: topBarHeight,
             screenWidth: screenW,
@@ -114,7 +118,7 @@ public final class WindowArranger: Sendable {
             gap: settings.gridGap
         )
         var updatedIni = 0
-        for (inst, frame) in zip(instances, allFrames) {
+        for (inst, frame) in zip(defaults, allFrames) {
             let userIni = URL(fileURLWithPath: inst.avdDirPath).appendingPathComponent("emulator-user.ini")
             if (try? AVDStore.updateKeyValueFile(at: userIni, updates: [
                 "window.x": "\(frame.x)",
@@ -128,23 +132,36 @@ public final class WindowArranger: Sendable {
             return .noVisibleWindows(updatedDefaultsCount: updatedIni)
         }
 
-        guard Self.isAccessibilityTrusted(prompt: true) else {
-            return .needsAccessibilityPermission(updatedDefaultsCount: updatedIni)
-        }
-
         let liveFrames = Self.computeGridFrames(
-            items: guiRunning.map { ($0.config.avdId, $0.state.pid, $0.config.lcdWidth, $0.config.lcdHeight) },
+            items: guiRunning.map { item in
+                let size = (nativeWindows[item.id]?.windowController as? NativePlayerWindowController)?.canvas.geometry
+                return (item.id, item.state.pid, size?.width ?? item.config.lcdWidth, size?.height ?? item.config.lcdHeight)
+            },
             screenOriginX: originX,
             screenTopY: topBarHeight,
             screenWidth: screenW,
             screenHeight: screenH,
             columns: settings.gridColumns,
             preferredWidth: settings.gridWindowWidth,
-            gap: settings.gridGap
+            gap: settings.gridGap,
+            chromeHeight: nativeWindows.isEmpty ? 38 : 70
         )
 
         var arranged = 0
         for frame in liveFrames {
+            guard let window = nativeWindows[frame.avdId] else { continue }
+            let x = CGFloat(frame.x)
+            let y = visibleFrame.maxY - CGFloat(frame.y - topBarHeight + frame.height)
+            window.deminiaturize(nil)
+            window.setFrame(CGRect(x: x, y: y, width: CGFloat(frame.width), height: CGFloat(frame.height)), display: true)
+            arranged += 1
+        }
+        let qt = liveFrames.filter { nativeWindows[$0.avdId] == nil }
+        guard !qt.isEmpty else { return .arrangedLive(count: arranged) }
+        guard Self.isAccessibilityTrusted(prompt: true) else {
+            return .needsAccessibilityPermission(updatedDefaultsCount: updatedIni)
+        }
+        for frame in qt {
             guard let pid = frame.pid else { continue }
             let script = """
             tell application "System Events"

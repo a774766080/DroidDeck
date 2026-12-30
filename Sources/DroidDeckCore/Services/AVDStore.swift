@@ -29,7 +29,7 @@ public enum AVDStoreError: LocalizedError {
 public final class AVDStore: @unchecked Sendable {
     public let avdHomeURL: URL
     public let storeFileURL: URL
-    private let fileManager: FileManager
+    let fileManager: FileManager
 
     public init(
         avdHomeURL: URL? = nil,
@@ -43,70 +43,47 @@ public final class AVDStore: @unchecked Sendable {
             .appendingPathComponent("Library/Application Support/DroidDeck/profiles.json")
     }
 
-    // MARK: - Persisted Metadata (profiles.json)
-
-    public func loadPersistedStore() -> PersistedStore {
-        if !fileManager.fileExists(atPath: storeFileURL.path) {
-            let legacyURL = fileManager.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/AndroidEmuManager/profiles.json")
-            if fileManager.fileExists(atPath: legacyURL.path),
-               let data = try? Data(contentsOf: legacyURL),
-               let decoded = try? JSONDecoder().decode(PersistedStore.self, from: data) {
-                try? savePersistedStore(decoded)
-                return decoded
-            }
-        }
-        guard fileManager.fileExists(atPath: storeFileURL.path),
-              let data = try? Data(contentsOf: storeFileURL),
-              let decoded = try? JSONDecoder().decode(PersistedStore.self, from: data) else {
-            return PersistedStore()
-        }
-        return decoded
-    }
-
-    public func savePersistedStore(_ store: PersistedStore) throws {
-        try fileManager.createDirectory(
-            at: storeFileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(store)
-        try data.write(to: storeFileURL, options: .atomic)
-    }
-
     // MARK: - System Images Discovery
 
     public func discoverSystemImages(sdkRoot: String) -> [SystemImageInfo] {
-        let sysImagesRoot = URL(fileURLWithPath: sdkRoot).appendingPathComponent("system-images", isDirectory: true)
-        guard let apiDirs = try? fileManager.contentsOfDirectory(at: sysImagesRoot, includingPropertiesForKeys: nil) else {
-            return []
-        }
+        discoverSystemImages(in: [sdkRoot])
+    }
 
+    public func discoverSystemImages(in roots: [String]) -> [SystemImageInfo] {
+        var seen = Set<String>()
         var results: [SystemImageInfo] = []
-        for apiDir in apiDirs where apiDir.lastPathComponent.hasPrefix("android-") {
-            let apiStr = apiDir.lastPathComponent.replacingOccurrences(of: "android-", with: "")
-            let apiLevel = Int(apiStr) ?? 0
-            guard let tagDirs = try? fileManager.contentsOfDirectory(at: apiDir, includingPropertiesForKeys: nil) else {
+
+        for root in roots {
+            let sysImagesRoot = URL(fileURLWithPath: root).appendingPathComponent("system-images", isDirectory: true)
+            guard let apiDirs = try? fileManager.contentsOfDirectory(at: sysImagesRoot, includingPropertiesForKeys: nil) else {
                 continue
             }
-            for tagDir in tagDirs where !tagDir.lastPathComponent.hasPrefix(".") {
-                guard let abiDirs = try? fileManager.contentsOfDirectory(at: tagDir, includingPropertiesForKeys: nil) else {
+
+            for apiDir in apiDirs where apiDir.lastPathComponent.hasPrefix("android-") {
+                let apiStr = apiDir.lastPathComponent.replacingOccurrences(of: "android-", with: "")
+                let apiLevel = Int(apiStr) ?? 0
+                guard let tagDirs = try? fileManager.contentsOfDirectory(at: apiDir, includingPropertiesForKeys: nil) else {
                     continue
                 }
-                for abiDir in abiDirs where !abiDir.lastPathComponent.hasPrefix(".") {
-                    let systemImg = abiDir.appendingPathComponent("system.img")
-                    guard fileManager.fileExists(atPath: systemImg.path) else { continue }
-                    let relPath = "system-images/\(apiDir.lastPathComponent)/\(tagDir.lastPathComponent)/\(abiDir.lastPathComponent)/"
-                    let versionLabel = Self.androidVersionName(for: apiLevel)
-                    let displayName = "\(versionLabel) (API \(apiLevel) · \(tagDir.lastPathComponent) · \(abiDir.lastPathComponent))"
-                    results.append(SystemImageInfo(
-                        apiLevel: apiLevel,
-                        tag: tagDir.lastPathComponent,
-                        abi: abiDir.lastPathComponent,
-                        relativePath: relPath,
-                        displayName: displayName
-                    ))
+                for tagDir in tagDirs where !tagDir.lastPathComponent.hasPrefix(".") {
+                    guard let abiDirs = try? fileManager.contentsOfDirectory(at: tagDir, includingPropertiesForKeys: nil) else {
+                        continue
+                    }
+                    for abiDir in abiDirs where !abiDir.lastPathComponent.hasPrefix(".") {
+                        let systemImg = abiDir.appendingPathComponent("system.img")
+                        guard fileManager.fileExists(atPath: systemImg.path) else { continue }
+                        let relPath = "system-images/\(apiDir.lastPathComponent)/\(tagDir.lastPathComponent)/\(abiDir.lastPathComponent)/"
+                        guard seen.insert(relPath).inserted else { continue }
+                        let versionLabel = Self.androidVersionName(for: apiLevel)
+                        let displayName = "\(versionLabel) (API \(apiLevel) · \(tagDir.lastPathComponent) · \(abiDir.lastPathComponent))"
+                        results.append(SystemImageInfo(
+                            apiLevel: apiLevel,
+                            tag: tagDir.lastPathComponent,
+                            abi: abiDir.lastPathComponent,
+                            relativePath: relPath,
+                            displayName: displayName
+                        ))
+                    }
                 }
             }
         }
@@ -132,7 +109,7 @@ public final class AVDStore: @unchecked Sendable {
 
     // MARK: - Load All AVDs
 
-    public func loadInstances(store: inout PersistedStore) -> [EmulatorInstance] {
+    public func loadInstances(store: inout PersistedStore) throws -> [EmulatorInstance] {
         guard let entries = try? fileManager.contentsOfDirectory(
             at: avdHomeURL,
             includingPropertiesForKeys: nil,
@@ -185,7 +162,7 @@ public final class AVDStore: @unchecked Sendable {
                     noSnapshot: true,
                     useKeycodeForwarding: config.enforceKeycodeForwarding,
                     extraArgs: "",
-                    note: config.avdId == "LR_1G_Android71" ? "1GB 轻量" : "",
+                    note: "",
                     sortOrder: store.profiles.count
                 )
                 store.profiles[config.avdId] = newProfile
@@ -206,7 +183,7 @@ public final class AVDStore: @unchecked Sendable {
         }
 
         if storeDirty {
-            try? savePersistedStore(store)
+            try savePersistedStore(store)
         }
 
         return instances.sorted {
@@ -227,8 +204,6 @@ public final class AVDStore: @unchecked Sendable {
                 return port
             }
         }
-        if avdId == "LR_Android71", !usedPorts.contains(5554) { return 5554 }
-        if avdId == "LR_1G_Android71", !usedPorts.contains(5556) { return 5556 }
         return nextAvailablePort(usedPorts: usedPorts)
     }
 
@@ -259,12 +234,19 @@ public final class AVDStore: @unchecked Sendable {
         config: AVDConfig,
         profile: InstanceProfile,
         sdkRoot: String,
+        additionalImageRoots: [String] = [],
         store: inout PersistedStore
     ) throws {
+        try validateProfileDestination()
         try validateNewAvdId(config.avdId)
-        let imgPath = URL(fileURLWithPath: sdkRoot).appendingPathComponent(config.systemImageRelPath)
-        guard fileManager.fileExists(atPath: imgPath.path) else {
-            throw AVDStoreError.systemImageMissing(imgPath.path)
+        let candidateRoots = [sdkRoot] + additionalImageRoots
+        let hasImage = candidateRoots.contains { root in
+            let imgPath = URL(fileURLWithPath: root).appendingPathComponent(config.systemImageRelPath)
+            return fileManager.fileExists(atPath: imgPath.path)
+        }
+        guard hasImage else {
+            let fallbackPath = URL(fileURLWithPath: sdkRoot).appendingPathComponent(config.systemImageRelPath).path
+            throw AVDStoreError.systemImageMissing(fallbackPath)
         }
 
         try fileManager.createDirectory(at: avdHomeURL, withIntermediateDirectories: true)
@@ -325,6 +307,7 @@ public final class AVDStore: @unchecked Sendable {
         if sourceIsRunning {
             throw AVDStoreError.sourceIsRunning(sourceAvdId)
         }
+        try validateProfileDestination()
         try validateNewAvdId(newAvdId)
 
         let sourceIniURL = avdHomeURL.appendingPathComponent("\(sourceAvdId).ini")
@@ -433,6 +416,7 @@ public final class AVDStore: @unchecked Sendable {
         avdDirPath: String,
         store: inout PersistedStore
     ) throws {
+        try validateProfileDestination()
         let avdDirURL = URL(fileURLWithPath: avdDirPath, isDirectory: true)
         let configURL = avdDirURL.appendingPathComponent("config.ini")
         guard fileManager.fileExists(atPath: configURL.path) else {
@@ -467,6 +451,7 @@ public final class AVDStore: @unchecked Sendable {
         if isRunning {
             throw AVDStoreError.sourceIsRunning(avdId)
         }
+        try validateProfileDestination()
         let iniURL = avdHomeURL.appendingPathComponent("\(avdId).ini")
         let dirURL = URL(fileURLWithPath: avdDirPath, isDirectory: true)
         if fileManager.fileExists(atPath: dirURL.path) {

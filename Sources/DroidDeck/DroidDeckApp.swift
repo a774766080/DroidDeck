@@ -32,18 +32,38 @@ struct DroidDeckApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var vm = ManagerViewModel()
     @Environment(\.openWindow) private var openWindow
+    @AppStorage("droiddeck.appearance") private var appearanceRaw: String = AppAppearance.dark.rawValue
+
+    private var appearance: AppAppearance {
+        AppAppearance(rawValue: appearanceRaw) ?? .dark
+    }
+
+    private func syncNSAppearance(_ mode: AppAppearance) {
+        switch mode {
+        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
+        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        case .system: NSApp.appearance = nil
+        }
+    }
 
     var body: some Scene {
         Window("DroidDeck", id: "main") {
-            MainWindowView(vm: vm)
+            MainWindowView(vm: vm, appearanceRaw: $appearanceRaw)
+                .preferredColorScheme(appearance.colorScheme)
+                .onOpenURL { url in vm.openLauncher(url) }
+                .onChange(of: appearanceRaw) { _, newValue in
+                    syncNSAppearance(AppAppearance(rawValue: newValue) ?? .dark)
+                }
                 .onAppear {
+                    syncNSAppearance(appearance)
                     appDelegate.onReopenMainWindow = { [openWindow] in
                         openWindow(id: "main")
                         NSApp.activate(ignoringOtherApps: true)
                     }
                 }
         }
-        .defaultSize(width: 980, height: 620)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1140, height: 680)
         .windowResizability(.contentMinSize)
 
         MenuBarExtra {
@@ -51,9 +71,10 @@ struct DroidDeckApp: App {
                 openWindow(id: "main")
                 NSApp.activate(ignoringOtherApps: true)
             }
+            .preferredColorScheme(appearance.colorScheme)
         } label: {
             HStack(spacing: 3) {
-                Image(systemName: vm.hostStats.runningCount > 0 ? "square.grid.2x2.fill" : "square.grid.2x2")
+                Image(systemName: "iphone.gen3")
                 if vm.hostStats.runningCount > 0 {
                     Text("\(vm.hostStats.runningCount)")
                 }

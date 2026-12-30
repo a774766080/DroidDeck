@@ -6,6 +6,9 @@ public enum EmulatorControllerError: LocalizedError {
     case portAlreadyInUse(Int)
     case alreadyRunning(String)
     case stopTimeout(String)
+    case conflictingArgument(String)
+    case noPorts
+    case sdkEnvironment(String)
 
     public var errorDescription: String? {
         switch self {
@@ -17,6 +20,11 @@ public enum EmulatorControllerError: LocalizedError {
             return "模拟器 \(avdId) 已在运行中"
         case .stopTimeout(let avdId):
             return "等待模拟器 \(avdId) 优雅退出超时"
+        case .noPorts: return "没有可用的模拟器端口组，请先关闭其他实例"
+        case .conflictingArgument(let arg):
+            return "原生窗口模式不允许额外参数 \(arg)，请在配置中移除它"
+        case .sdkEnvironment(let detail):
+            return "Android SDK 环境不可用：\(detail)"
         }
     }
 }
@@ -24,8 +32,10 @@ public enum EmulatorControllerError: LocalizedError {
 public final class EmulatorController: Sendable {
     private let avdStore: AVDStore
     private let processMonitor: ProcessMonitor
+    private let logs: URL
 
-    public init(avdStore: AVDStore, processMonitor: ProcessMonitor) {
+    public init(avdStore: AVDStore, processMonitor: ProcessMonitor, logs: URL = EmulatorController.logDirectoryURL()) {
+        self.logs = logs
         self.avdStore = avdStore
         self.processMonitor = processMonitor
     }
@@ -39,10 +49,17 @@ public final class EmulatorController: Sendable {
         logDirectoryURL().appendingPathComponent("\(avdId).log")
     }
 
+    static func usesNativeWindow(_ instance: EmulatorInstance, enabled: Bool) -> Bool {
+        // Existing profiles predate the per-instance switch. An absent value
+        // adopts the new native player, while an explicit false keeps Qt.
+        enabled && instance.profile.useNativeWindow != false
+    }
+
     public func buildLaunchArguments(
         instance: EmulatorInstance,
         port: Int,
-        headless: Bool
+        headless: Bool,
+        nativePlayerEnabled: Bool = true
     ) -> [String] {
         var args: [String] = [
             "-avd", instance.config.avdId,
@@ -59,6 +76,7 @@ public final class EmulatorController: Sendable {
         if instance.profile.useKeycodeForwarding {
             args.append("-use-keycode-forwarding")
         }
+
         if instance.profile.noSnapshot {
             args.append("-no-snapshot")
         }
@@ -71,11 +89,15 @@ public final class EmulatorController: Sendable {
         if instance.profile.noAudio {
             args.append("-no-audio")
         }
-        if headless {
+        let nativePlayer = Self.usesNativeWindow(instance, enabled: nativePlayerEnabled)
+        if headless || nativePlayer {
             args.append("-no-window")
         }
 
         let extra = ShellRunner.splitExtraArguments(instance.profile.extraArgs)
+        if nativePlayer {
+            args.append(contentsOf: ["-grpc", "\(port + 3000)", "-grpc-use-token"])
+        }
         args.append(contentsOf: extra)
         return args
     }
@@ -85,114 +107,112 @@ public final class EmulatorController: Sendable {
         headless: Bool,
         settings: GlobalSettings,
         activePorts: Set<Int>
-    ) async throws -> Int {
-        let emuPath = settings.emulatorPath
-        guard FileManager.default.isExecutableFile(atPath: emuPath) else {
-            throw EmulatorControllerError.emulatorBinaryMissing(emuPath)
+    ) async throws -> (port: Int, pid: Int32) {
+        let runtime = EngineRuntimeResolver.resolve(settings: settings)
+        let environment = SDKEnvironmentChecker.inspect(settings: settings, instance: instance, runtime: runtime)
+        guard environment.isReady else {
+            throw EmulatorControllerError.sdkEnvironment(environment.issues.joined(separator: "\n"))
         }
+        let emuPath = environment.emulatorPath
+        let adbPath = environment.adbPath
+        let imageSDKRoot = environment.sdkRoot
 
-        let snapshot = await processMonitor.poll(adbPath: settings.adbPath)
-        if snapshot.runningByAvd[instance.config.avdId] != nil {
-            throw EmulatorControllerError.alreadyRunning(instance.config.avdId)
+        let nativePlayer = Self.usesNativeWindow(instance, enabled: settings.nativePlayerEnabled)
+        if nativePlayer { try Self.validateNativeArguments(instance.profile.extraArgs) }
+        let snapshot = await processMonitor.poll(adbPath: adbPath)
+        guard snapshot.valid else { throw TransportError.unavailable }
+        guard snapshot.runningByAvd[instance.id] == nil else {
+            throw EmulatorControllerError.alreadyRunning(instance.id)
         }
-
-        let runningPorts = Set(snapshot.runningByAvd.values.map(\.port)).union(activePorts)
-        let targetPort: Int
-        if !runningPorts.contains(instance.profile.preferredPort) {
-            targetPort = instance.profile.preferredPort
-        } else {
-            targetPort = AVDStore.nextAvailablePort(usedPorts: runningPorts)
+        let busy = Set(snapshot.runningByAvd.values.map(\.port)).union(activePorts)
+        let lease = try await LaunchPorts.shared.reserve(avd: instance.id, preferred: instance.profile.preferredPort,
+                                                         native: nativePlayer, busy: busy)
+        let targetPort = lease.console
+        if !nativePlayer {
+            await applyEmulatorHostDefaults(avdDirPath: instance.avdDirPath, instance: instance)
         }
-
-        // Apply macOS Android Emulator keyboard/clipboard/pinch defaults & ensure AVD.conf keycode forwarding
-        await applyEmulatorHostDefaults(avdDirPath: instance.avdDirPath, instance: instance)
-
-        // Clean stale locks since we verified this AVD has no running QEMU process
-        avdStore.cleanStaleLocks(avdDirPath: instance.avdDirPath)
-
-        let args = buildLaunchArguments(instance: instance, port: targetPort, headless: headless)
+        // QEMU arbitrates ownership. A missing ps row is not proof that a disk lock is stale.
+        let args = buildLaunchArguments(instance: instance, port: targetPort, headless: headless,
+                                        nativePlayerEnabled: settings.nativePlayerEnabled)
+        let adbDir = URL(fileURLWithPath: adbPath).deletingLastPathComponent().path
+        let emuDir = URL(fileURLWithPath: emuPath).deletingLastPathComponent().path
         let env: [String: String] = [
-            "ANDROID_HOME": settings.sdkRoot,
-            "ANDROID_SDK_ROOT": settings.sdkRoot,
-            "PATH": "\(settings.sdkRoot)/platform-tools:\(settings.sdkRoot)/emulator:/usr/bin:/bin:/usr/sbin:/sbin"
+            "ANDROID_HOME": imageSDKRoot,
+            "ANDROID_AVD_HOME": avdStore.avdHomeURL.path,
+            "ANDROID_SDK_ROOT": imageSDKRoot,
+            "PATH": "\(adbDir):\(emuDir):/usr/bin:/bin:/usr/sbin:/sbin"
         ]
 
-        let logPath = Self.logFileURL(for: instance.config.avdId).path
-        try ShellRunner.launchDetached(
-            executable: emuPath,
-            arguments: args,
-            environment: env,
-            logFilePath: logPath
-        )
+        let logPath = logs.appendingPathComponent(instance.id + ".log").path
+        let child: Int32
+        do {
+            try Task.checkCancellation()
+            child = try ShellRunner.launchDetached(executable: emuPath, arguments: args,
+                                                   environment: env, logFilePath: logPath)
+        } catch {
+            await LaunchPorts.shared.finish(avd: instance.id, lease: lease, launched: false)
+            throw error
+        }
+        await LaunchPorts.shared.finish(avd: instance.id, lease: lease, launched: true)
 
         // Kick off background post-boot launcher if autoLaunchPackage is configured
         let pkg = instance.profile.autoLaunchPackage.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !pkg.isEmpty {
-            let adbPath = settings.adbPath
-            let serial = "emulator-\(targetPort)"
+        if pkg.range(of: #"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*$"#, options: .regularExpression) != nil {
+            let process = RunningProcessInfo(pid: child, ppid: 0, avdId: instance.id, port: targetPort,
+                                             isHeadless: headless || nativePlayer, rssMB: 0, cpuPercent: 0,
+                                             commandLine: args.joined(separator: " "))
             Task.detached(priority: .utility) {
-                await Self.waitForBootAndLaunchPackage(adbPath: adbPath, serial: serial, packageName: pkg)
+                await Self.waitForBootAndLaunchPackage(adbPath: adbPath, process: process, packageName: pkg)
             }
         }
 
-        return targetPort
+        return (targetPort, child)
     }
 
-    public func stop(
-        avdId: String,
-        port: Int?,
-        pid: Int32?,
-        adbPath: String,
-        force: Bool = false
-    ) async {
-        if !force, let port {
-            let serial = "emulator-\(port)"
-            _ = await ShellRunner.run(
-                executable: adbPath,
-                arguments: ["-s", serial, "emu", "kill"],
-                timeoutSeconds: 8
-            )
-            // Wait up to 12 seconds for graceful shutdown
-            for _ in 0..<24 {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                let snap = await processMonitor.poll(adbPath: adbPath)
-                if snap.runningByAvd[avdId] == nil {
-                    return
-                }
+    static func validateNativeArguments(_ raw: String) throws {
+        let managed: Set<String> = ["avd", "port", "ports", "no-window", "window", "qt-hide-window",
+                                    "no-qt-hide-window", "idle-grpc-timeout", "qemu", "report-console",
+                                    "read-only", "is-restart", "hide-window"]
+        for arg in ShellRunner.splitExtraArguments(raw) where arg.hasPrefix("-") || arg.hasPrefix("@") {
+            let flag = arg.drop(while: { $0 == "-" }).prefix(while: { $0 != "=" })
+                .replacingOccurrences(of: "_", with: "-").lowercased()
+            if managed.contains(flag) || flag.hasPrefix("grpc") || flag.hasPrefix("@") {
+                throw EmulatorControllerError.conflictingArgument("-" + flag)
             }
         }
+    }
 
-        // Fallback terminate / kill
-        let currentPid: Int32?
-        if let pid {
-            currentPid = pid
-        } else {
-            let snap = await processMonitor.poll(adbPath: adbPath)
-            currentPid = snap.runningByAvd[avdId]?.pid
-        }
-        if let targetPid = currentPid {
-            kill(targetPid, SIGTERM)
-            for _ in 0..<10 {
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                if kill(targetPid, 0) != 0 { return }
+    public func stop(instance: EmulatorInstance, adbPath: String, force: Bool = false) async throws {
+        guard let proc = instance.process, instance.state.pid == proc.pid, instance.state.activePort == proc.port,
+              proc.avdId == instance.id, ProcessMonitor.current(proc) else { throw TransportError.identity }
+        if !force, await ProcessMonitor.matchesGuest(proc, adbPath: adbPath) {
+            _ = await ShellRunner.run(executable: adbPath,
+                arguments: ["-s", "emulator-\(proc.port)", "emu", "kill"], timeoutSeconds: 8)
+            for _ in 0..<24 {
+                if !ProcessMonitor.current(proc) { return }
+                try await Task.sleep(for: .milliseconds(500))
             }
-            kill(targetPid, SIGKILL)
-            try? await Task.sleep(nanoseconds: 400_000_000)
         }
+        for signal in [SIGTERM, SIGKILL] {
+            guard ProcessMonitor.current(proc) else { return }
+            kill(proc.pid, signal)
+            for _ in 0..<10 {
+                try await Task.sleep(for: .milliseconds(300))
+                if !ProcessMonitor.current(proc) { return }
+            }
+        }
+        throw EmulatorControllerError.stopTimeout(instance.id)
     }
 
     public func switchDisplayMode(
         instance: EmulatorInstance,
         toHeadless: Bool,
         settings: GlobalSettings
-    ) async throws -> Int {
-        await stop(
-            avdId: instance.config.avdId,
-            port: instance.state.activePort,
-            pid: instance.state.pid,
-            adbPath: settings.adbPath,
-            force: false
-        )
+    ) async throws -> (port: Int, pid: Int32) {
+        if settings.nativePlayerEnabled && instance.profile.useNativeWindow != false {
+            try Self.validateNativeArguments(instance.profile.extraArgs)
+        }
+        try await stop(instance: instance, adbPath: settings.adbPath)
         // Brief pause to let QEMU release AVD lock files cleanly
         try? await Task.sleep(nanoseconds: 700_000_000)
         return try await start(
@@ -247,29 +267,13 @@ public final class EmulatorController: Sendable {
             pauseWhenMinimized: instance.config.pauseWhenMinimized
         )
 
-        // Ensure LR71Sync LaunchAgent is active if present
-        let syncPlist = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/local.lr71.sync.plist")
-        if FileManager.default.fileExists(atPath: syncPlist.path) {
-            let uid = getuid()
-            let check = await ShellRunner.run(
-                executable: "/bin/launchctl",
-                arguments: ["print", "gui/\(uid)/local.lr71.sync"],
-                timeoutSeconds: 3
-            )
-            if !check.succeeded {
-                _ = await ShellRunner.run(
-                    executable: "/bin/launchctl",
-                    arguments: ["bootstrap", "gui/\(uid)", syncPlist.path],
-                    timeoutSeconds: 3
-                )
-            }
-        }
     }
 
-    private static func waitForBootAndLaunchPackage(adbPath: String, serial: String, packageName: String) async {
+    private static func waitForBootAndLaunchPackage(adbPath: String, process: RunningProcessInfo, packageName: String) async {
+        let serial = "emulator-\(process.port)"
         for _ in 0..<90 {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard ProcessMonitor.current(process) else { return }
             let state = await ShellRunner.run(
                 executable: adbPath,
                 arguments: ["-s", serial, "get-state"],
@@ -284,6 +288,7 @@ public final class EmulatorController: Sendable {
                 timeoutSeconds: 3
             )
             if boot.succeeded, boot.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+                guard await ProcessMonitor.matchesGuest(process, adbPath: adbPath) else { return }
                 _ = await ShellRunner.run(
                     executable: adbPath,
                     arguments: ["-s", serial, "shell", "monkey", "-p", packageName, "-c", "android.intent.category.LAUNCHER", "1"],

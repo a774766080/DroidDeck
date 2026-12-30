@@ -97,7 +97,7 @@ public enum ShellRunner {
         arguments: [String],
         environment: [String: String],
         logFilePath: String
-    ) throws {
+    ) throws -> Int32 {
         let logURL = URL(fileURLWithPath: logFilePath)
         try FileManager.default.createDirectory(
             at: logURL.deletingLastPathComponent(),
@@ -113,10 +113,12 @@ public enum ShellRunner {
             try data.write(to: logURL, options: .atomic)
         }
 
-        let cmd = "nohup \(quotedExec) \(quotedArgs) </dev/null >>\(quotedLog) 2>&1 &!"
+        let cmd = "nohup \(quotedExec) \(quotedArgs) </dev/null >>\(quotedLog) 2>&1 &! print -r -- $!"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-c", cmd]
+        let output = Pipe()
+        process.standardOutput = output
+        process.arguments = ["-fc", cmd]
         var merged = ProcessInfo.processInfo.environment
         for (k, v) in environment {
             merged[k] = v
@@ -124,11 +126,14 @@ public enum ShellRunner {
         process.environment = merged
         try process.run()
         process.waitUntilExit()
-        if process.terminationStatus != 0 {
+        let child = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        guard process.terminationStatus == 0, let pid = Int32(child.trimmingCharacters(in: .whitespacesAndNewlines)),
+              pid > 0 else {
             throw NSError(domain: "ShellRunner", code: Int(process.terminationStatus), userInfo: [
                 NSLocalizedDescriptionKey: "启动命令失败（退出码 \(process.terminationStatus)）"
             ])
         }
+        return pid
     }
 
     public static func shellQuote(_ value: String) -> String {
