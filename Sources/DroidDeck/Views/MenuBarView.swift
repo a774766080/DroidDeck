@@ -133,7 +133,7 @@ private struct MenuBarInstanceRow: View {
                     }
                     .buttonStyle(DeckPrimaryButtonStyle(compact: true))
                 } else {
-                    Button("切窗口") {
+                    Button("重启打开") {
                         vm.switchDisplayMode(inst, toHeadless: false)
                     }
                     .buttonStyle(DeckPrimaryButtonStyle(

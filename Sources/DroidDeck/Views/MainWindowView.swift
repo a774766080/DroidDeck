@@ -560,7 +560,7 @@ public struct MainWindowView: View {
                 Menu {
                     let choices = vm.syncCandidates
                     if choices.count < 2 {
-                        Text("请勾选至少两台已连接的原生播放窗口")
+                        Text("请勾选至少两台已打开画面的模拟器")
                     } else {
                         Text("选择主控窗口 · 共 \(choices.count) 台")
                         ForEach(choices) { item in
@@ -677,8 +677,6 @@ public struct MainWindowView: View {
             return true
         case .running:
             return item.state.isRunning || item.state.isBusy
-        case .native:
-            return item.nativeEndpoint != nil || item.profile.useNativeWindow != false
         case .background:
             return item.state.isHeadless && !vm.playerOpen(item.id)
         case .stopped:
@@ -694,7 +692,6 @@ public struct MainWindowView: View {
         switch item {
         case .all: return DeckTheme.accent
         case .running: return DeckTheme.accent
-        case .native: return DeckTheme.syncBlue
         case .background: return DeckTheme.amber
         case .stopped: return .secondary
         }
@@ -835,9 +832,6 @@ private struct InstanceCardRow: View {
                     }
                     if instance.profile.useCustomRamdisk {
                         DeckBadge("ROOT", tint: DeckTheme.purple)
-                    }
-                    if instance.nativeEndpoint != nil {
-                        DeckBadge("原生", icon: "macwindow", tint: DeckTheme.syncBlue)
                     }
                     if instance.hasStaleLocks && !instance.state.isRunning {
                         Image(systemName: "lock.trianglebadge.exclamationmark")
@@ -1180,7 +1174,7 @@ private struct InstanceActionsBar: View {
                     }
                     .buttonStyle(DeckPrimaryButtonStyle(compact: true))
                 } else {
-                    Button("切有窗口") {
+                    Button("重启打开") {
                         vm.switchDisplayMode(instance, toHeadless: false)
                     }
                     .buttonStyle(DeckPrimaryButtonStyle(
@@ -1190,7 +1184,7 @@ private struct InstanceActionsBar: View {
                             startPoint: .leading, endPoint: .trailing
                         )
                     ))
-                    .help("关闭无窗口进程并保持同端口重启为带窗口模式")
+                    .help("重启该外部后台进程并打开播放窗口")
                 }
 
                 Button("停止") {

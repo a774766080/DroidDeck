@@ -36,7 +36,6 @@ public enum AppAppearance: String, CaseIterable, Identifiable {
 public enum InstanceFilter: String, CaseIterable, Identifiable {
     case all = "all"
     case running = "running"
-    case native = "native"
     case background = "background"
     case stopped = "stopped"
 
@@ -46,7 +45,6 @@ public enum InstanceFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return "全部设备"
         case .running: return "运行中"
-        case .native: return "原生窗口"
         case .background: return "后台挂机"
         case .stopped: return "已停止"
         }
@@ -56,7 +54,6 @@ public enum InstanceFilter: String, CaseIterable, Identifiable {
         switch self {
         case .all: return "square.grid.2x2"
         case .running: return "play.circle"
-        case .native: return "macwindow"
         case .background: return "moon.zzz"
         case .stopped: return "stop.circle"
         }

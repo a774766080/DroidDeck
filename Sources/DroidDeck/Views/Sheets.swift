@@ -460,17 +460,9 @@ public struct EditProfileSheet: View {
                     }
                     TextField("启动就绪后自动打开 App 包名", text: $profile.autoLaunchPackage)
                     Toggle("开启 macOS 键位转发（快捷键/Ctrl）", isOn: $config.enforceKeycodeForwarding)
-                    Toggle("使用原生播放窗口（下次启动生效）", isOn: Binding(
-                        get: { profile.useNativeWindow ?? true },
-                        set: { profile.useNativeWindow = $0 }
-                    ))
                     Toggle("关闭模拟器声音 (-no-audio)", isOn: $profile.noAudio)
                     Toggle("跳过开机动画 (-no-boot-anim)", isOn: $profile.noBootAnim)
                     Toggle("禁用快照 (-no-snapshot)", isOn: $profile.noSnapshot)
-                    Toggle("最小化时不暂停模拟", isOn: Binding(
-                        get: { !config.pauseWhenMinimized },
-                        set: { config.pauseWhenMinimized = !$0 }
-                    ))
                     TextField("额外启动参数（可选，如 -show-kernel）", text: $profile.extraArgs)
                 }
 
@@ -493,6 +485,7 @@ public struct EditProfileSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button("保存配置") {
                     profile.useKeycodeForwarding = config.enforceKeycodeForwarding
+                    profile.useNativeWindow = true
                     do {
                         try vm.saveEditedInstance(
                             config: config,
@@ -618,7 +611,6 @@ public struct GlobalSettingsSheet: View {
     @Environment(\.colorScheme) private var scheme
     @ObservedObject var vm: ManagerViewModel
     @LocalState private var draft: GlobalSettings
-    @LocalState private var axTrusted: Bool = WindowArranger.isAccessibilityTrusted(prompt: false)
 
     public init(vm: ManagerViewModel) {
         self.vm = vm
@@ -656,11 +648,10 @@ public struct GlobalSettingsSheet: View {
                         .textSelection(.enabled)
                 }
 
-                Section("外部 SDK 兼容与默认配置") {
+                Section("默认配置") {
                     TextField("外部 Android SDK 路径（可选回退）", text: $draft.sdkRoot)
-                    TextField("默认 Root Ramdisk 镜像", text: $draft.defaultRamdiskPath)
-                    TextField("新建默认自启 App 包名", text: $draft.defaultAutoLaunchPackage)
-                    Toggle("启用原生播放窗口（内置引擎前台启动需要）", isOn: $draft.nativePlayerEnabled)
+                    TextField("默认 Root Ramdisk 镜像（可选）", text: $draft.defaultRamdiskPath)
+                    TextField("新建默认自启 App 包名（留空不自启）", text: $draft.defaultAutoLaunchPackage)
                 }
 
                 Section("运行环境检查") {
@@ -691,29 +682,6 @@ public struct GlobalSettingsSheet: View {
                     Stepper("窗口间距：\(draft.gridGap) px",
                             value: $draft.gridGap, in: 4...40, step: 4)
                 }
-
-                Section("macOS 辅助功能权限（排列 Qt 窗口所需，原生窗口无需权限）") {
-                    HStack {
-                        Label(
-                            axTrusted ? "已授权，可直接移动与缩放外部 Qt 窗口" : "未授权（原生播放窗口不受影响）",
-                            systemImage: axTrusted ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
-                        )
-                        .foregroundStyle(axTrusted ? DeckTheme.accent : DeckTheme.amber)
-                        Spacer()
-                        if !axTrusted {
-                            Button("打开系统设置") {
-                                _ = WindowArranger.isAccessibilityTrusted(prompt: true)
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }
-                        }
-                        Button("重检") {
-                            axTrusted = WindowArranger.isAccessibilityTrusted(prompt: false)
-                        }
-                    }
-                }
-
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
@@ -727,6 +695,7 @@ public struct GlobalSettingsSheet: View {
                     .buttonStyle(DeckSecondaryButtonStyle())
                     .keyboardShortcut(.cancelAction)
                 Button("保存") {
+                    draft.nativePlayerEnabled = true
                     try? vm.saveGlobalSettings(draft)
                     dismiss()
                 }
@@ -737,7 +706,7 @@ public struct GlobalSettingsSheet: View {
             .padding(.vertical, 12)
             .background(DeckTheme.sidebarBackground(scheme))
         }
-        .frame(width: 590, height: 540)
+        .frame(width: 590, height: 485)
     }
 }
 

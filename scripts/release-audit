@@ -54,11 +54,15 @@ apk_document_association() {
 }
 runtime="$app/Contents/Resources/Runtime"
 no_full_sdk() {
-  local entry
-  while IFS= read -r -d '' entry; do
-    [[ "$entry" == "$runtime/emulator" || "$entry" == "$runtime/platform-tools" ]] || return 1
-  done < <(find "$app/Contents" -type d \
-    \( -iname sdk -o -name emulator -o -name platform-tools -o -name system-images -o -name build-tools -o -name cmdline-tools -o -name platforms \) -print0)
+  local entry found
+  found="$(find "$app/Contents" -type d \
+    \( -iname sdk -o -name emulator -o -name platform-tools -o -name system-images -o -name build-tools -o -name cmdline-tools -o -name platforms \) -print)"
+  if [[ -n "$found" ]]; then
+    while IFS= read -r entry; do
+      [[ -z "$entry" ]] && continue
+      [[ "$entry" == "$runtime/emulator" || "$entry" == "$runtime/platform-tools" ]] || return 1
+    done <<< "$found"
+  fi
   [[ -z "$(find "$app/Contents" -name system.img -print -quit)" ]]
 }
 valid_runtime() {

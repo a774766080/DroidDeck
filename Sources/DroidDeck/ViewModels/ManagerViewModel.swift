@@ -256,7 +256,7 @@ public final class ManagerViewModel: ObservableObject {
         if item.nativeEndpoint != nil {
             if playerOpen(item.id), let status = windowStatus[item.id], status != "原生播放中" { return status }
             if !item.state.bootCompleted { return "系统启动中" }
-            return playerOpen(item.id) ? "原生播放中" : "后台运行"
+            return playerOpen(item.id) ? "运行中" : "后台挂机"
         }
         return item.state.statusLabel
     }
@@ -268,7 +268,7 @@ public final class ManagerViewModel: ObservableObject {
             guard let item = instances.first(where: { $0.id == id }), !item.readOnly else { return }
             if item.nativeEndpoint != nil { openNativePlayer(item) }
             else if item.state.isHeadless {
-                showToast("此实例已在后台运行，切换到 Qt 窗口需要手动重启", style: .warning)
+                showToast("此实例由外部无窗口启动，请点击重启打开画面", style: .warning)
             } else if item.state.isRunning { focusInstance(item) }
             else if !item.state.isBusy { startInstance(item, headless: false) }
         }
@@ -326,7 +326,7 @@ public final class ManagerViewModel: ObservableObject {
                 operations[id] = nil
                 launches[id] = ticket
                 pendingStates[id] = .starting(port: result.port, headless: headless)
-                if !headless && current.nativePlayerEnabled && item.profile.useNativeWindow != false {
+                if !headless {
                     opening[id] = result.pid
                 }
                 applyPendingImmediately(avdId: id)
@@ -407,7 +407,7 @@ public final class ManagerViewModel: ObservableObject {
 
     public func startSynchronization(from id: String) {
         if !players.startSynchronization(sourceID: id) {
-            showToast("请勾选至少两台已连接的原生播放窗口", style: .warning)
+            showToast("请勾选至少两台已打开画面的模拟器", style: .warning)
         }
     }
 
@@ -467,7 +467,7 @@ public final class ManagerViewModel: ObservableObject {
             case .arrangedLive(let count):
                 showToast("已将 \(count) 个模拟器窗口按宫格排列", style: .success)
             case .needsAccessibilityPermission(let updated):
-                showToast("排列外部窗口需要辅助功能权限，已预设 \(updated) 台启动坐标", style: .warning)
+                showToast("请先打开至少一台模拟器画面后再排列（已预设 \(updated) 台坐标）", style: .info)
             case .noVisibleWindows(let updated):
                 showToast("当前无带窗口运行中的模拟器，已为 \(updated) 台写入宫格默认坐标", style: .info)
             }
