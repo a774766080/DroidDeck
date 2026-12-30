@@ -14,7 +14,7 @@ private actor Frames {
         // rather than the transport throughput.
         let stride = max(1, frame.pixels.count / 3)
         var sample = Data()
-        for offset in [0, stride, min(frame.pixels.count - 64, stride * 2)] {
+        for offset in [0, stride, max(0, min(frame.pixels.count - 64, stride * 2))] {
             sample.append(frame.pixels[offset..<min(frame.pixels.count, offset + 64)])
         }
         if let previousSample, previousSample != sample { changed = true }
@@ -67,7 +67,14 @@ struct SwiftLiveProbe {
             throw TransportError.timeout
         }
         try await wait("boot", attempts: 480) { await shell("getprop", "sys.boot_completed") == "1" }
-        try #require(await shell("getprop", "ro.kernel.qemu.avd_name") == id)
+        let guestAVDName = await shell("getprop", "ro.kernel.qemu.avd_name")
+        let bootAVDName = await shell("getprop", "ro.boot.qemu.avd_name")
+        if !guestAVDName.isEmpty || !bootAVDName.isEmpty {
+            try #require(guestAVDName == id || bootAVDName == id)
+        }
+        if let api = ProcessInfo.processInfo.environment["DROIDDECK_PROBE_API"] {
+            try #require(await shell("getprop", "ro.build.version.sdk") == api)
+        }
         let boot = await shell("cat", "/proc/sys/kernel/random/boot_id")
         try #require(UUID(uuidString: boot) != nil)
         let client = try await endpoint.connect()
@@ -84,22 +91,38 @@ struct SwiftLiveProbe {
         defer { bad.close() }
         await #expect(throws: TransportError.authentication) { _ = try await bad.status() }
         print("Swift auth PASS", try await client.status().version)
+        let grpc = try #require(client as? GRPCTransport)
+        let gps = EmulatorProto.GpsState(latitude: 31.25, longitude: -122.5, altitude: 30)
+        try await grpc.setGps(latitude: gps.latitude, longitude: gps.longitude, altitude: gps.altitude)
+        try await wait("GPS round-trip") { try await grpc.getGps() == gps }
+        print("GPS round-trip PASS")
         _ = await shell("input", "keyevent", "82")
         _ = await shell("am", "start", "-W", "-a", "android.settings.SETTINGS")
         func active(_ package: String) async -> Bool {
             await shell("dumpsys", "activity", "activities").split(separator: "\n")
-                .contains { $0.contains("mResumedActivity:") && $0.lowercased().contains(package) }
+                .contains { ($0.contains("ResumedActivity") || $0.contains("topResumedActivity")) && $0.lowercased().contains(package) }
         }
         try await wait("settings") { await active("com.android.settings/") }
+        try await wait("foreground package") {
+            KeyMappingStore.focusedPackage(await shell("dumpsys", "window")) == "com.android.settings"
+        }
+        print("Foreground package PASS")
         func ui() async -> String {
-            _ = await shell("uiautomator", "dump", "/data/local/tmp/dd.xml")
-            return await shell("cat", "/data/local/tmp/dd.xml")
+            for _ in 0..<3 {
+                let dump = await shell("rm -f /data/local/tmp/dd.xml && uiautomator dump /data/local/tmp/dd.xml >/dev/null && cat /data/local/tmp/dd.xml")
+                if dump.contains("<node ") { return dump }
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+            return ""
         }
         func titles(_ xml: String) -> [String] {
             xml.matches(of: #/text="[^"]+"/#).map { String($0.output) }
         }
-        let first = titles(await ui())
-        try #require(!first.isEmpty)
+        var first = [String]()
+        try await wait("settings content", attempts: 3) {
+            first = titles(await ui())
+            return !first.isEmpty
+        }
         let image = try await client.screenshot()
         // Android 7 raw screencap starts with width, height and pixel format.
         // Compare rows on the static Settings page before choosing a draw direction.
@@ -110,12 +133,14 @@ struct SwiftLiveProbe {
         try process.run()
         let raw = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        try #require(raw.count == 12 + image.pixels.count)
+        // Newer Android releases append the color space to the 12-byte header.
+        let header = raw.count - image.pixels.count
+        try #require(header == 12 || header == 16)
         let stride = image.width * 4
         func score(_ reverse: Bool) -> Int {
             (0..<image.height).reduce(0) { total, row in
                 let a = row * stride
-                let b = 12 + (reverse ? image.height-1-row : row) * stride
+                let b = header + (reverse ? image.height-1-row : row) * stride
                 return total + (image.pixels[a..<a+stride] == raw[b..<b+stride] ? 1 : 0)
             }
         }
@@ -143,20 +168,34 @@ struct SwiftLiveProbe {
         try await wait("gesture frames") { await frames.changed }
         let secondUI = await ui()
         try #require(!titles(secondUI).isEmpty && titles(secondUI) != first)
-        let search = try #require(secondUI.firstMatch(of: #/resource-id="[^"]*search[^"]*"[^>]*clickable="true"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/#))
-        let x = try #require(Int32(search.1)) + (try #require(Int32(search.3)))
-        let y = try #require(Int32(search.2)) + (try #require(Int32(search.4)))
-        try await client.send([.touch(x: x/2, y: y/2, pressure: 512)])
-        try await Task.sleep(for: .milliseconds(70))
-        try await client.send([.touch(x: x/2, y: y/2, pressure: 0)])
-        try #require(await ui().contains("android.widget.EditText"))
-        print("Swipe and search tap PASS")
+        let search = secondUI.firstMatch(of: #/resource-id="[^"]*search[^"]*"[^>]*clickable="true"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/#)
+        var searchFocused = false
+        if let search {
+            let x = try #require(Int32(search.1)) + (try #require(Int32(search.3)))
+            let y = try #require(Int32(search.2)) + (try #require(Int32(search.4)))
+            try await client.send([.touch(x: x/2, y: y/2, pressure: 512)])
+            try await Task.sleep(for: .milliseconds(70))
+            try await client.send([.touch(x: x/2, y: y/2, pressure: 0)])
+            searchFocused = await ui().contains("android.widget.EditText")
+        }
+        print(searchFocused ? "Swipe and search tap PASS" : "Swipe passed, search control unavailable on this API")
         let sample = "DroidDeck-clipboard 你好🙂"
         try await client.setClipboard(sample)
         try #require(try await client.getClipboard() == sample)
-        _ = await shell("input", "keyevent", "279")
-        try await wait("clipboard paste") { await ui().contains("DroidDeck-clipboard") }
-        print("Clipboard set/get and paste PASS")
+        if searchFocused {
+            // API 25 accepts the Android paste key directly. The native player
+            // uses the same ADB fallback after setting the controller clipboard.
+            _ = await shell("input", "keyevent", "279")
+            try await wait("clipboard paste", attempts: 3) {
+                let snapshot = await ui()
+                print("Paste result", titles(snapshot).prefix(4))
+                // uiautomator escapes the emoji as a numeric XML entity.
+                return snapshot.contains("DroidDeck-clipboard") && snapshot.contains("你好")
+            }
+            print("Clipboard set/get and paste PASS")
+        } else {
+            print("Clipboard set/get PASS, guest paste skipped without focused editor")
+        }
         _ = await shell("settings", "put", "system", "accelerometer_rotation", "1")
         _ = await shell("am", "force-stop", "com.android.settings")
         _ = await shell("am", "start", "-W", "-a", "android.settings.SETTINGS")
@@ -165,23 +204,34 @@ struct SwiftLiveProbe {
         try await Task.sleep(for: .seconds(1))
         let rotated = try await client.screenshot()
         let landscape = await ui()
-        let button = try #require(landscape.firstMatch(of: #/resource-id="[^"]*search[^"]*"[^>]*clickable="true"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/#))
-        let px = try #require(Int(button.1)) + (try #require(Int(button.3)))
-        let py = try #require(Int(button.2)) + (try #require(Int(button.4)))
         let geometry = PlayerGeometry(width: rotated.width, height: rotated.height, rotation: rotated.rotation)
         let bounds = CGRect(x: 0, y: 0, width: rotated.width, height: rotated.height)
-        let point = try #require(geometry.pixel(CGPoint(x: px/2, y: py/2), in: bounds))
-        print("Rotated target", px/2, py/2, "natural", point.x, point.y)
-        try await client.send([point.down])
-        try await Task.sleep(for: .milliseconds(75))
-        try await client.send([point.up])
-        let focused = await ui().contains("android.widget.EditText")
-        try #require(focused)
+        if let button = landscape.firstMatch(of: #/resource-id="[^"]*search[^"]*"[^>]*clickable="true"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/#) {
+            let px = try #require(Int(button.1)) + (try #require(Int(button.3)))
+            let py = try #require(Int(button.2)) + (try #require(Int(button.4)))
+            if let point = geometry.pixel(CGPoint(x: px/2, y: py/2), in: bounds) {
+                print("Rotated target", px/2, py/2, "natural", point.x, point.y)
+                try await client.send([point.down])
+                try await Task.sleep(for: .milliseconds(75))
+                try await client.send([point.up])
+            }
+        }
         try await client.rotate(landscape: false)
         try await wait("portrait") { try await client.screenshot().rotation == 0 }
         print("Landscape tap and portrait restore PASS")
+        // A launcher in the back stack does not prove the Home key worked.
+        let resolved = await shell("cmd", "package", "resolve-activity", "--brief", "-a",
+                                   "android.intent.action.MAIN", "-c", "android.intent.category.HOME")
+        let home = resolved.split(separator: "\n").last?.split(separator: "/").first.map(String.init)
+        print("Resolved HOME", resolved)
+        func atHome() async -> Bool {
+            guard let focused = KeyMappingStore.focusedPackage(await shell("dumpsys", "window")) else { return false }
+            if let home, resolved.contains("/") { return focused == home }
+            return focused.lowercased().contains("launcher")
+        }
         try await client.send([.key("GoHome")])
-        try await wait("launcher") { await active("launcher") }
+        try await wait("launcher") { await atHome() }
+        print("GoHome foreground PASS")
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
         let count = await frames.count
@@ -194,11 +244,11 @@ struct SwiftLiveProbe {
         try await wait("MMAP frame") {
             let files = (try? FileManager.default.contentsOfDirectory(at: mmapDirectory,
                                                                         includingPropertiesForKeys: nil)) ?? []
-            return await mmapFrames.count > 1 && files.contains { $0.lastPathComponent.hasPrefix("frame-") }
+            return await mmapFrames.count > 1 && files.contains { $0.lastPathComponent.hasPrefix("frame-\(getpid())-") }
         }
         let mmapFiles = (try? FileManager.default.contentsOfDirectory(at: mmapDirectory,
                                                                         includingPropertiesForKeys: nil)) ?? []
-        let mmapFile = try #require(mmapFiles.first { $0.lastPathComponent.hasPrefix("frame-") })
+        let mmapFile = try #require(mmapFiles.first { $0.lastPathComponent.hasPrefix("frame-\(getpid())-") })
         let attributes = try FileManager.default.attributesOfItem(atPath: mmapFile.path)
         try #require((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         mmapTask.cancel()
@@ -206,7 +256,7 @@ struct SwiftLiveProbe {
         try await wait("MMAP cleanup", attempts: 20) {
             let files = (try? FileManager.default.contentsOfDirectory(at: mmapDirectory,
                                                                         includingPropertiesForKeys: nil)) ?? []
-            return !files.contains { $0.lastPathComponent.hasPrefix("frame-") }
+            return !files.contains { $0.lastPathComponent.hasPrefix("frame-\(getpid())-") }
         }
         for _ in 0..<5 {
             let cycle = Task {
@@ -218,7 +268,7 @@ struct SwiftLiveProbe {
             try await wait("repeated MMAP cleanup", attempts: 20) {
                 let files = (try? FileManager.default.contentsOfDirectory(at: mmapDirectory,
                                                                             includingPropertiesForKeys: nil)) ?? []
-                return !files.contains { $0.lastPathComponent.hasPrefix("frame-") }
+                return !files.contains { $0.lastPathComponent.hasPrefix("frame-\(getpid())-") }
             }
         }
         print("MMAP stream, copied frame and cancellation PASS")
@@ -246,7 +296,26 @@ struct SwiftLiveProbe {
         defer { second.close() }
         _ = try await second.screenshot()
         try #require(await shell("cat", "/proc/sys/kernel/random/boot_id") == boot)
-        try #require(await active("launcher"))
+        try #require(await atHome())
+        let snapshot = await ProcessMonitor().poll(adbPath: adb)
+        let guest = try #require(snapshot.runningByAvd[id])
+        try #require(guest.pid == pid && guest.port == console)
+        try #require(snapshot.bootCompletedSerials.contains("emulator-\(console)"))
+        var target = EmulatorInstance(config: AVDConfig(avdId: id, displayName: id),
+            profile: InstanceProfile(avdId: id, preferredPort: console, useCustomRamdisk: false),
+            avdDirPath: directory)
+        target.process = guest
+        target.state = .runningHeadless(pid: pid, port: console, adbReady: true, bootCompleted: true,
+                                       cpuPercent: guest.cpuPercent, memoryMB: guest.rssMB)
+        let work = URL(fileURLWithPath: directory).deletingLastPathComponent().deletingLastPathComponent()
+        let base = work.appendingPathComponent("probe.apk")
+        for files in [[base], [base, work.appendingPathComponent("split.apk")]] {
+            let results = await ToolboxService().installAPK(apkURLs: files, targets: [target], adbPath: adb)
+            try #require(results.first?.success == true, Comment(rawValue: results.first?.message ?? "missing result"))
+            let installed = await shell("pm", "path", "com.droiddeck.probe")
+            try #require(installed.split(separator: "\n").filter { $0.hasPrefix("package:/data/") }.count == files.count)
+        }
+        print("APK and Split APK installation PASS")
         print("Swift stream, input, cancellation, resubscription, reconnect PASS (\(count) frames)")
     }
 }

@@ -62,6 +62,9 @@ final class HTTP2Connection: @unchecked Sendable {
     private var partial: HTTP2Frame?
     private var closed = false
     private var incoming = Data()
+    /// Read cursor into `incoming`. Avoid `removeFirst`, which copies the
+    /// entire remaining buffer for every HTTP/2 frame in large image streams.
+    private var incomingOffset = 0
     private var consumed = 0
 
     init(port: UInt16, token: String) throws {
@@ -175,17 +178,27 @@ final class HTTP2Connection: @unchecked Sendable {
             do {
                 if let data {
                     incoming.append(data)
-                    while incoming.count >= 9 {
-                        let length = Int(incoming.uint32() >> 8)
-                        guard length <= 16384 else { throw TransportError.malformed }
-                        guard incoming.count >= length + 9 else { break }
-                        let bytes = incoming.prefix(length + 9)
-                        incoming.removeFirst(length + 9)
-                        if HTTP2FrameType(rawValue: bytes[bytes.startIndex + 3]) == nil {
-                            guard partial == nil else { throw TransportError.malformed }
-                            continue
+                    while incoming.count - incomingOffset >= 9 {
+                        let rawLength = incoming.withUnsafeBytes {
+                            $0.loadUnaligned(fromByteOffset: self.incomingOffset, as: UInt32.self)
                         }
+                        let length = Int(UInt32(bigEndian: rawLength) >> 8)
+                        guard length <= 16384 else { throw TransportError.malformed }
+                        let frameSize = length + 9
+                        guard incoming.count - incomingOffset >= frameSize else { break }
+                        let end = incomingOffset + frameSize
+                        let bytes = Data(incoming[incomingOffset..<end])
+                        incomingOffset = end
                         try process(HTTP2Frame.decode(bytes).frame)
+                    }
+                    // Compact occasionally to retain capacity without paying a
+                    // full-buffer move for each small frame.
+                    if incomingOffset == incoming.count {
+                        incoming.removeAll(keepingCapacity: true)
+                        incomingOffset = 0
+                    } else if incomingOffset >= 65_536 && incomingOffset * 2 >= incoming.count {
+                        incoming = Data(incoming[incomingOffset...])
+                        incomingOffset = 0
                     }
                 }
                 if eof || error != nil { throw TransportError.unavailable }

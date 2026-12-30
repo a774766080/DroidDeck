@@ -51,7 +51,7 @@ valid_signature() { codesign --verify --deep --strict "$app" >/dev/null 2>&1; }
 apk_document_association() {
   /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0' "$app/Contents/Info.plist" 2>/dev/null | grep -Eiq '^apk$' &&
   /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeRole' "$app/Contents/Info.plist" 2>/dev/null | grep -Eiq '^(Editor|Viewer)$' &&
-  /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:LSItemContentTypes' "$app/Contents/Info.plist" 2>/dev/null | grep -q 'public.archive.apk'
+  /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:LSItemContentTypes' "$app/Contents/Info.plist" 2>/dev/null | grep -Eq '(public\.archive\.apk|com\.android\.apk)'
 }
 runtime="$app/Contents/Resources/Runtime"
 no_full_sdk() {

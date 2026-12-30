@@ -83,6 +83,8 @@ public struct AVDConfig: Equatable, Sendable {
 public struct InstanceProfile: Codable, Equatable, Sendable {
     public var avdId: String
     public var preferredPort: Int
+    /// Built-in one-click Magisk Root toggle (managed per system image).
+    public var rootEnabled: Bool
     public var useCustomRamdisk: Bool
     public var customRamdiskPath: String
     public var autoLaunchPackage: String
@@ -96,10 +98,28 @@ public struct InstanceProfile: Codable, Equatable, Sendable {
     public var extraArgs: String
     public var note: String
     public var sortOrder: Int
+    /// Optional per-instance HTTP proxy passed to the Android emulator.
+    public var proxyEnabled: Bool
+    public var proxyHost: String
+    public var proxyPort: Int
+    public var proxyUsername: String
+    public var proxyPassword: String
+
+    public var hasRootAccess: Bool {
+        rootEnabled || useCustomRamdisk
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case avdId, preferredPort, rootEnabled, useCustomRamdisk, customRamdiskPath, autoLaunchPackage,
+             useNativeWindow, defaultHeadless, noAudio, noBootAnim, noSnapshot,
+             useKeycodeForwarding, extraArgs, note, sortOrder, proxyEnabled, proxyHost,
+             proxyPort, proxyUsername
+    }
 
     public init(
         avdId: String,
         preferredPort: Int,
+        rootEnabled: Bool = false,
         useCustomRamdisk: Bool = false,
         customRamdiskPath: String = "",
         autoLaunchPackage: String = "",
@@ -111,10 +131,16 @@ public struct InstanceProfile: Codable, Equatable, Sendable {
         useKeycodeForwarding: Bool = true,
         extraArgs: String = "",
         note: String = "",
-        sortOrder: Int = 0
+        sortOrder: Int = 0,
+        proxyEnabled: Bool = false,
+        proxyHost: String = "",
+        proxyPort: Int = 8080,
+        proxyUsername: String = "",
+        proxyPassword: String = ""
     ) {
         self.avdId = avdId
         self.preferredPort = preferredPort
+        self.rootEnabled = rootEnabled
         self.useCustomRamdisk = useCustomRamdisk
         self.customRamdiskPath = customRamdiskPath
         self.autoLaunchPackage = autoLaunchPackage
@@ -127,6 +153,38 @@ public struct InstanceProfile: Codable, Equatable, Sendable {
         self.extraArgs = extraArgs
         self.note = note
         self.sortOrder = sortOrder
+        self.proxyEnabled = proxyEnabled
+        self.proxyHost = proxyHost
+        self.proxyPort = proxyPort
+        self.proxyUsername = proxyUsername
+        self.proxyPassword = proxyPassword
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        avdId = try c.decode(String.self, forKey: .avdId)
+        preferredPort = try c.decode(Int.self, forKey: .preferredPort)
+        rootEnabled = try c.decodeIfPresent(Bool.self, forKey: .rootEnabled) ?? false
+        useCustomRamdisk = try c.decodeIfPresent(Bool.self, forKey: .useCustomRamdisk) ?? false
+        customRamdiskPath = try c.decodeIfPresent(String.self, forKey: .customRamdiskPath) ?? ""
+        autoLaunchPackage = try c.decodeIfPresent(String.self, forKey: .autoLaunchPackage) ?? ""
+        useNativeWindow = try c.decodeIfPresent(Bool.self, forKey: .useNativeWindow)
+        defaultHeadless = try c.decodeIfPresent(Bool.self, forKey: .defaultHeadless) ?? false
+        noAudio = try c.decodeIfPresent(Bool.self, forKey: .noAudio) ?? true
+        noBootAnim = try c.decodeIfPresent(Bool.self, forKey: .noBootAnim) ?? true
+        noSnapshot = try c.decodeIfPresent(Bool.self, forKey: .noSnapshot) ?? true
+        useKeycodeForwarding = try c.decodeIfPresent(Bool.self, forKey: .useKeycodeForwarding) ?? true
+        extraArgs = try c.decodeIfPresent(String.self, forKey: .extraArgs) ?? ""
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
+        proxyEnabled = try c.decodeIfPresent(Bool.self, forKey: .proxyEnabled) ?? false
+        proxyHost = try c.decodeIfPresent(String.self, forKey: .proxyHost) ?? ""
+        proxyPort = try c.decodeIfPresent(Int.self, forKey: .proxyPort) ?? 8080
+        proxyUsername = try c.decodeIfPresent(String.self, forKey: .proxyUsername) ?? ""
+        // Proxy credentials are intentionally session-only. Keeping the password
+        // out of profiles.json avoids plaintext secrets and leaves room for a
+        // future Keychain-backed credential provider.
+        proxyPassword = ""
     }
 }
 
@@ -328,15 +386,20 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
     public var gridWindowWidth: Int
     public var gridGap: Int
     public var nativePlayerEnabled: Bool
+    /// Limit rendering work for windows that are visible but not focused.
+    public var throttleBackgroundWindows: Bool
+    public var backgroundMaxFPS: Int
 
     private enum CodingKeys: String, CodingKey {
         case sdkRoot, defaultRamdiskPath, defaultAutoLaunchPackage, batchLaunchIntervalSeconds
         case gridColumns, gridWindowWidth, gridGap, nativePlayerEnabled
+        case throttleBackgroundWindows, backgroundMaxFPS
     }
 
     public init(sdkRoot: String, defaultRamdiskPath: String, defaultAutoLaunchPackage: String,
                 batchLaunchIntervalSeconds: Int, gridColumns: Int, gridWindowWidth: Int,
-                gridGap: Int, nativePlayerEnabled: Bool = true) {
+                gridGap: Int, nativePlayerEnabled: Bool = true,
+                throttleBackgroundWindows: Bool = true, backgroundMaxFPS: Int = 12) {
         self.sdkRoot = sdkRoot
         self.defaultRamdiskPath = defaultRamdiskPath
         self.defaultAutoLaunchPackage = defaultAutoLaunchPackage
@@ -345,6 +408,8 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
         self.gridWindowWidth = gridWindowWidth
         self.gridGap = gridGap
         self.nativePlayerEnabled = nativePlayerEnabled
+        self.throttleBackgroundWindows = throttleBackgroundWindows
+        self.backgroundMaxFPS = min(60, max(1, backgroundMaxFPS))
     }
 
     public init(from decoder: Decoder) throws {
@@ -357,6 +422,8 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
         gridWindowWidth = try values.decode(Int.self, forKey: .gridWindowWidth)
         gridGap = try values.decode(Int.self, forKey: .gridGap)
         nativePlayerEnabled = try values.decodeIfPresent(Bool.self, forKey: .nativePlayerEnabled) ?? true
+        throttleBackgroundWindows = try values.decodeIfPresent(Bool.self, forKey: .throttleBackgroundWindows) ?? true
+        backgroundMaxFPS = min(60, max(1, try values.decodeIfPresent(Int.self, forKey: .backgroundMaxFPS) ?? 12))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -369,6 +436,8 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
         try values.encode(gridWindowWidth, forKey: .gridWindowWidth)
         try values.encode(gridGap, forKey: .gridGap)
         try values.encode(nativePlayerEnabled, forKey: .nativePlayerEnabled)
+        try values.encode(throttleBackgroundWindows, forKey: .throttleBackgroundWindows)
+        try values.encode(backgroundMaxFPS, forKey: .backgroundMaxFPS)
     }
 
     public static func makeDefault() -> GlobalSettings {

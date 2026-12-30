@@ -44,6 +44,7 @@ struct TouchPixel: Equatable {
 @MainActor
 final class PlayerInputQueue {
     private let transport: any EmulatorTransport
+    private let pasteFallback: (() async throws -> Void)?
     private var queue: [PlayerInput] = []
     private var lastWasMove = false
     // A local pointer and a synchronized pointer share Android slot 0.
@@ -91,6 +92,7 @@ final class PlayerInputQueue {
     var failed: (() -> Void)?
     var rotationFailed: (() -> Void)?
     private var rotationTask: Task<Void, Never>?
+    private var pasteTask: Task<Void, Never>?
     private var pinchPoints: (TouchPixel, TouchPixel)?
     private var pinchBounds: (width: Int, height: Int)?
 
@@ -105,7 +107,11 @@ final class PlayerInputQueue {
         }
     }
 
-    init(_ transport: any EmulatorTransport) { self.transport = transport }
+    init(_ transport: any EmulatorTransport,
+         pasteFallback: (() async throws -> Void)? = nil) {
+        self.transport = transport
+        self.pasteFallback = pasteFallback
+    }
 
     @discardableResult
     func down(_ point: TouchPixel?, owner: UUID? = nil) -> Bool {
@@ -126,7 +132,7 @@ final class PlayerInputQueue {
     }
 
     func scroll(from start: TouchPixel, to end: TouchPixel) {
-        guard !closing, pinchPoints == nil, finger == nil, queue.count < 58 else { return }
+        guard !closing, pinchPoints == nil, finger == nil, start != end, queue.count < 58 else { return }
         enqueue(start.down)
         let steps = 6
         for index in 1...steps {
@@ -194,13 +200,29 @@ final class PlayerInputQueue {
 
     func paste(_ value: String) {
         guard !closing, !value.isEmpty else { return }
-        Task {
-            await worker?.value
+        let previous = pasteTask
+        let task = Task { @MainActor [weak self, transport] in
+            await previous?.value
+            guard !Task.isCancelled, let self, !self.closing else { return }
             do {
                 try await transport.setClipboard(value)
-                enqueue(.key("Paste"))
+                if let pasteFallback {
+                    try await pasteFallback()
+                } else {
+                    // Keep the transport-only path useful for tests and
+                    // non-ADB clients. The full shortcut is one batch so a
+                    // modifier cannot race the following key event.
+                    enqueue([.keyDown("Control"), .key("v"), .keyUp("Control")])
+                }
+                await self.worker?.value
             } catch { failed?() }
         }
+        pasteTask = task
+    }
+
+    func setGps(_ gps: EmulatorProto.GpsState) async throws {
+        guard !closing else { throw TransportError.unavailable }
+        try await transport.setGps(latitude: gps.latitude, longitude: gps.longitude, altitude: gps.altitude)
     }
 
     func copy() async throws -> String {
@@ -211,8 +233,13 @@ final class PlayerInputQueue {
     }
 
     private func enqueue(_ input: PlayerInput, move: Bool = false) {
+        enqueue([input], move: move)
+    }
+
+    private func enqueue(_ inputs: [PlayerInput], move: Bool = false) {
         guard !closing else { return }
-        queue.append(input)
+        guard !inputs.isEmpty else { return }
+        queue.append(contentsOf: inputs)
         lastWasMove = move
         guard worker == nil else { return }
         worker = Task {
@@ -269,6 +296,8 @@ final class PlayerInputQueue {
             closing = true
         }
         rotationTask?.cancel()
+        pasteTask?.cancel()
+        pasteTask = nil
         await worker?.value
         let pendingRelease = outstanding
         if let pendingRelease {

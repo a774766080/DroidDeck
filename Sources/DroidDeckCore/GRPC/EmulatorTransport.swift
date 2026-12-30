@@ -84,6 +84,8 @@ public struct EmulatorFrame: Sendable {
 
 public enum PlayerInput: Sendable, Equatable {
     case key(String)
+    case keyDown(String)
+    case keyUp(String)
     case text(String)
     case touch(x: Int32, y: Int32, pressure: Int32)
     case touches([TouchPoint])
@@ -91,8 +93,19 @@ public enum PlayerInput: Sendable, Equatable {
     var encoded: Data {
         var writer = ProtoWriter()
         switch self {
-        case .key(let key):
-            writer.field(1, message: EmulatorProto.KeyboardEvent(key: key).encoded)
+        case .key(let key), .keyDown(let key), .keyUp(let key):
+            let type: Int32
+            switch self {
+            case .keyDown: type = 0
+            case .keyUp: type = 1
+            default: type = 2
+            }
+            // The controller drops the named Control key on some images,
+            // turning Ctrl+V into a literal v. Use the left Ctrl scan code.
+            let event = key == "Control"
+                ? EmulatorProto.KeyboardEvent(eventType: type, codeType: 4, keyCode: 59)
+                : EmulatorProto.KeyboardEvent(key: key, eventType: type)
+            writer.field(1, message: event.encoded)
         case .text(let text):
             writer.field(1, message: EmulatorProto.KeyboardEvent(text: text).encoded)
         case let .touch(x, y, pressure):
@@ -124,12 +137,51 @@ public protocol EmulatorTransport: Sendable {
     func setClipboard(_ text: String) async throws
     func getClipboard() async throws -> String
     func rotate(landscape: Bool) async throws
+    func setGps(latitude: Double, longitude: Double, altitude: Double) async throws
     func close()
 }
 
-final class GRPCTransport: EmulatorTransport {
+public extension EmulatorTransport {
+    func setGps(latitude: Double, longitude: Double, altitude: Double = 0) async throws {
+        throw TransportError.unavailable
+    }
+}
+
+final class FrameAdmission: @unchecked Sendable {
+    private let lock = NSLock()
+    private let enabled: Bool
+    private let interval: TimeInterval
+    private var focused = true
+    private var miniaturized = false
+    private var lastRead: TimeInterval?
+
+    init(enabled: Bool = true, maxFPS: Int = 12) {
+        self.enabled = enabled
+        interval = 1.0 / Double(max(1, maxFPS))
+    }
+
+    func update(focused: Bool, miniaturized: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        if focused || self.focused { lastRead = nil }
+        self.focused = focused
+        self.miniaturized = miniaturized
+    }
+
+    func allow() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard enabled, !focused else { lastRead = Date.timeIntervalSinceReferenceDate; return true }
+        guard !miniaturized else { return false }
+        let now = Date.timeIntervalSinceReferenceDate
+        if let lastRead, now - lastRead < interval { return false }
+        lastRead = now
+        return true
+    }
+}
+
+final class GRPCTransport: @unchecked Sendable, EmulatorTransport {
     private let connection: HTTP2Connection
     private let format = EmulatorProto.ImageFormat(format: 1).encoded
+    var frameAdmission: FrameAdmission?
 
     init(port: UInt16, token: String) throws {
         connection = try HTTP2Connection(port: port, token: token)
@@ -177,6 +229,9 @@ final class GRPCTransport: EmulatorTransport {
         try Task.checkCancellation()
         for try await message in connection.request("streamScreenshot", messages: [format], streaming: true) {
             try Task.checkCancellation()
+            // Reject a background frame before reading the MMAP. This keeps the
+            // large pixel copy out of the throttled path entirely.
+            if let frameAdmission, !frameAdmission.allow() { continue }
             let frame = try EmulatorFrame(message, sideChannel: sideChannel?.read())
             sideChannel?.didDeliverFrame = true
             try await consume(frame)
@@ -217,6 +272,32 @@ final class GRPCTransport: EmulatorTransport {
         _ = try await unary("setPhysicalModel", [model.data])
     }
 
+    func setGps(latitude: Double, longitude: Double, altitude: Double = 0) async throws {
+        guard latitude.isFinite, longitude.isFinite, altitude.isFinite,
+              (-90...90).contains(latitude), (-180...180).contains(longitude) else {
+            throw TransportError.malformed
+        }
+        _ = try await unary("setGps", [EmulatorProto.GpsState(latitude: latitude, longitude: longitude, altitude: altitude).encoded])
+    }
+
+    func getGps() async throws -> EmulatorProto.GpsState {
+        var state = EmulatorProto.GpsState(latitude: 0, longitude: 0)
+        var reader = ProtoReader(try await unary("getGps", [Data()]))
+        while !reader.isAtEnd {
+            let item = try reader.next()
+            guard item.wireType == 1 else { continue }
+            let bits = item.value.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+            let value = Double(bitPattern: UInt64(littleEndian: bits))
+            switch item.field {
+            case 2: state.latitude = value
+            case 3: state.longitude = value
+            case 6: state.altitude = value
+            default: continue
+            }
+        }
+        return state
+    }
+
     func close() { connection.close() }
 }
 
@@ -237,7 +318,7 @@ private final class MMapFrameStore: @unchecked Sendable {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("DroidDeck", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        url = directory.appendingPathComponent("frame-\(UUID().uuidString).rgba")
+        url = directory.appendingPathComponent("frame-\(getpid())-\(UUID().uuidString).rgba")
         guard FileManager.default.createFile(atPath: url.path, contents: Data(count: byteCount),
                                              attributes: [.posixPermissions: 0o600]) else {
             throw TransportError.unavailable

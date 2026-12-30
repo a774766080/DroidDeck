@@ -7,7 +7,7 @@ public struct RemoteSystemImage: Identifiable, Hashable, Sendable {
     public let packagePath: String       // e.g. "system-images;android-25;default;arm64-v8a"
     public let relativePath: String      // e.g. "system-images/android-25/default/arm64-v8a/"
     public let apiLevel: Int
-    public let tag: String               // "default"
+    public let tag: String               // "default", "google_apis" or "google_apis_playstore"
     public let abi: String               // "arm64-v8a"
     public let displayName: String
     public let revision: String
@@ -68,33 +68,44 @@ public enum SystemImageInstallerError: LocalizedError {
 
 public final class SystemImageInstaller: Sendable {
     public static let manifestURL = URL(string: "https://dl.google.com/android/repository/sys-img/android/sys-img2-3.xml")!
+    public static let googleAPIsManifestURL = URL(string: "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml")!
+    public static let googlePlayManifestURL = URL(string: "https://dl.google.com/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml")!
     public static let repositoryBaseURL = URL(string: "https://dl.google.com/android/repository/sys-img/android/")!
 
     public init() {}
 
     /// Fetches the official Google Android system image manifest and returns Apple Silicon (arm64-v8a) images.
     public func fetchCatalog() async throws -> [RemoteSystemImage] {
-        var req = URLRequest(url: Self.manifestURL)
-        req.timeoutInterval = 20
-        req.setValue("DroidDeck/1.0", forHTTPHeaderField: "User-Agent")
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await URLSession.shared.data(for: req)
-        } catch {
-            throw SystemImageInstallerError.manifestFetchFailed(error.localizedDescription)
+        var all: [RemoteSystemImage] = []
+        for url in [Self.manifestURL, Self.googleAPIsManifestURL, Self.googlePlayManifestURL] {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 20
+            req.setValue("DroidDeck/1.0", forHTTPHeaderField: "User-Agent")
+            do {
+                let (data, response) = try await URLSession.shared.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    continue // optional repositories are unavailable in some regions
+                }
+                all.append(contentsOf: try Self.parseManifest(data: data))
+            } catch let error as SystemImageInstallerError {
+                if url == Self.manifestURL { throw error }
+            } catch {
+                if url == Self.manifestURL {
+                    throw SystemImageInstallerError.manifestFetchFailed(error.localizedDescription)
+                }
+            }
         }
-
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw SystemImageInstallerError.manifestFetchFailed("HTTP \(http.statusCode)")
+        let parsed = Dictionary(grouping: all, by: \.packagePath).compactMap { _, values in
+            values.max { $0.revision.compare($1.revision, options: .numeric) == .orderedAscending }
         }
-
-        let parsed = try Self.parseManifest(data: data)
         guard !parsed.isEmpty else {
             throw SystemImageInstallerError.manifestParseFailed
         }
-        return parsed
+        return parsed.sorted { lhs, rhs in
+            if lhs.recommended != rhs.recommended { return lhs.recommended }
+            if lhs.apiLevel != rhs.apiLevel { return lhs.apiLevel < rhs.apiLevel }
+            return lhs.tag < rhs.tag
+        }
     }
 
     /// Parses Google's `sys-img2-3.xml` into sorted ARM64 `RemoteSystemImage` entries (Android 7.1 recommended first).
@@ -106,19 +117,23 @@ public final class SystemImageInstaller: Sendable {
             throw SystemImageInstallerError.manifestParseFailed
         }
 
-        // Keep default AOSP arm64-v8a images for clean compatibility (API 25, 28, 29, 30, 31, 33, 34, 35)
+        // Keep the supported ARM64 images for AOSP and Google API repositories.
         let allowedAPIs: Set<Int> = [25, 28, 29, 30, 31, 33, 34, 35]
+        let allowedTags: Set<String> = ["default", "google_apis", "google_apis_playstore"]
         var bestByPath: [String: RemoteSystemImage] = [:]
 
         for raw in delegate.entries {
+            let repository = raw.tag == "default" ? "android" : raw.tag
+            guard let base = URL(string: "https://dl.google.com/android/repository/sys-img/\(repository)/") else { continue }
             guard raw.abi == "arm64-v8a",
-                  raw.tag == "default",
+                  allowedTags.contains(raw.tag),
                   allowedAPIs.contains(raw.apiLevel),
-                  raw.packagePath == "system-images;android-\(raw.apiLevel);default;arm64-v8a",
+                  raw.packagePath == "system-images;android-\(raw.apiLevel);\(raw.tag);arm64-v8a",
                   raw.sizeBytes > 0,
                   raw.sha1Hex.utf8.count == 40, raw.sha1Hex.allSatisfy(\.isHexDigit),
-                  let fullURL = URL(string: raw.urlString, relativeTo: repositoryBaseURL)?.absoluteURL,
-                  fullURL.deletingLastPathComponent() == repositoryBaseURL,
+                  let fullURL = URL(string: raw.urlString, relativeTo: base)?.absoluteURL,
+                  fullURL.host == "dl.google.com",
+                  fullURL.path.hasPrefix("/android/repository/sys-img/"),
                   fullURL.pathExtension == "zip" else {
                 continue
             }
@@ -137,7 +152,7 @@ public final class SystemImageInstaller: Sendable {
                 downloadURL: fullURL,
                 sizeBytes: raw.sizeBytes,
                 sha1Hex: raw.sha1Hex.lowercased(),
-                recommended: raw.apiLevel == 25
+                recommended: raw.apiLevel == 25 && raw.tag == "default"
             )
             if let existing = bestByPath[candidate.packagePath] {
                 if candidate.revision.compare(existing.revision, options: .numeric) == .orderedDescending {
@@ -163,23 +178,126 @@ public final class SystemImageInstaller: Sendable {
         try Task.checkCancellation()
         onProgress(.init(packagePath: image.packagePath, stage: "正在连接 Google 服务器...",
                          fraction: 0, downloadedBytes: 0, totalBytes: image.sizeBytes))
-        var request = URLRequest(url: image.downloadURL)
-        request.timeoutInterval = 60
-        request.setValue("DroidDeck/1.0", forHTTPHeaderField: "User-Agent")
-        let zipURL: URL
-        let response: URLResponse
+        let zipURL = try await downloadResumable(image: image, sdkRoot: sdkRoot, onProgress: onProgress)
         do {
-            let progress = DownloadObserver(image: image, report: onProgress)
-            (zipURL, response) = try await URLSession.shared.download(for: request, delegate: progress)
+            let result = try await installArchive(zipURL, image: image, sdkRoot: sdkRoot, onProgress: onProgress)
+            try? FileManager.default.removeItem(at: zipURL)
+            try? FileManager.default.removeItem(at: zipURL.deletingPathExtension().appendingPathExtension("meta.json"))
+            return result
         } catch {
-            try Task.checkCancellation()
+            // Keep the .part file and metadata for a future invocation. This is intentional
+            // for cancellation, transient network failures and checksum retries.
+            throw error
+        }
+    }
+
+    private struct DownloadMetadata: Codable, Sendable {
+        var url: String
+        var sizeBytes: Int64
+        var sha1Hex: String
+        var etag: String?
+        var lastModified: String?
+    }
+
+    /// Downloads into a stable .downloads directory and resumes an existing partial file.
+    /// A 200 response after a Range request means the server ignored the range, so the
+    /// partial file is safely replaced. The small Data chunks used here keep the logic
+    /// deterministic and make it easy to exercise with a local HTTP test server.
+    private func downloadResumable(
+        image: RemoteSystemImage,
+        sdkRoot: String,
+        onProgress: @escaping @Sendable (ImageDownloadProgress) -> Void
+    ) async throws -> URL {
+        let fm = FileManager.default
+        let dir = URL(fileURLWithPath: sdkRoot, isDirectory: true).appendingPathComponent(".downloads", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let id = Self.sha1Hex(Data(image.packagePath.utf8))
+        let part = dir.appendingPathComponent("\(id).part")
+        let metaURL = dir.appendingPathComponent("\(id).meta.json")
+        let metadata = DownloadMetadata(url: image.downloadURL.absoluteString, sizeBytes: image.sizeBytes,
+                                        sha1Hex: image.sha1Hex.lowercased(), etag: nil, lastModified: nil)
+        var offset: Int64 = 0
+        var resume = false
+        if let data = try? Data(contentsOf: metaURL), let old = try? JSONDecoder().decode(DownloadMetadata.self, from: data),
+           old.url == metadata.url, old.sizeBytes == metadata.sizeBytes, old.sha1Hex == metadata.sha1Hex,
+           let attrs = try? fm.attributesOfItem(atPath: part.path), let bytes = (attrs[.size] as? NSNumber)?.int64Value,
+           bytes > 0, bytes < image.sizeBytes {
+            offset = bytes
+            resume = true
+        } else {
+            try? fm.removeItem(at: part)
+        }
+        var request = URLRequest(url: image.downloadURL)
+        request.timeoutInterval = 120
+        request.setValue("DroidDeck/1.0", forHTTPHeaderField: "User-Agent")
+        if resume {
+            request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+            if let old = try? Data(contentsOf: metaURL), let parsed = try? JSONDecoder().decode(DownloadMetadata.self, from: old) {
+                if let etag = parsed.etag { request.setValue(etag, forHTTPHeaderField: "If-Range") }
+                else if let modified = parsed.lastModified { request.setValue(modified, forHTTPHeaderField: "If-Range") }
+            }
+        }
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do { (bytes, response) = try await URLSession.shared.bytes(for: request) }
+        catch {
             throw SystemImageInstallerError.downloadFailed(error.localizedDescription)
         }
-        defer { try? FileManager.default.removeItem(at: zipURL) }
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw SystemImageInstallerError.downloadFailed("HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)，请检查网络后重试。")
+        guard let http = response as? HTTPURLResponse else {
+            throw SystemImageInstallerError.downloadFailed("服务器未返回 HTTP 响应")
         }
-        return try await installArchive(zipURL, image: image, sdkRoot: sdkRoot, onProgress: onProgress)
+        let append = resume && http.statusCode == 206
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            throw SystemImageInstallerError.downloadFailed("HTTP \(http.statusCode)，请检查网络后重试。")
+        }
+        if !append { offset = 0; try? fm.removeItem(at: part) }
+        if !fm.fileExists(atPath: part.path) { fm.createFile(atPath: part.path, contents: nil) }
+        let handle = try FileHandle(forWritingTo: part)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(offset))
+        // Persist metadata before streaming so cancellation still leaves a resumable
+        // part even when the response body terminates unexpectedly.
+        let responseMetadata = DownloadMetadata(url: metadata.url, sizeBytes: metadata.sizeBytes,
+                                                sha1Hex: metadata.sha1Hex,
+                                                etag: http.value(forHTTPHeaderField: "ETag"),
+                                                lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
+        try? JSONEncoder().encode(responseMetadata).write(to: metaURL, options: .atomic)
+        var total = offset
+        var buffer = Data()
+        buffer.reserveCapacity(65_536)
+        do {
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                buffer.append(byte)
+                if buffer.count >= 65_536 {
+                    try handle.write(contentsOf: buffer)
+                    total += Int64(buffer.count)
+                    buffer.removeAll(keepingCapacity: true)
+                    onProgress(.init(packagePath: image.packagePath, stage: "正在下载（\(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)) / \(image.formattedSize)）...",
+                                     fraction: min(0.85, Double(total) / Double(max(1, image.sizeBytes)) * 0.85),
+                                     downloadedBytes: total, totalBytes: image.sizeBytes))
+                }
+            }
+            if !buffer.isEmpty {
+                try handle.write(contentsOf: buffer)
+                total += Int64(buffer.count)
+            }
+        } catch {
+            // The completed buffer is deliberately flushed before propagating cancellation
+            // so a later invocation can resume from the last durable byte.
+            if !buffer.isEmpty {
+                try? handle.write(contentsOf: buffer)
+            }
+            throw error
+        }
+        try JSONEncoder().encode(responseMetadata).write(to: metaURL, options: .atomic)
+        onProgress(.init(packagePath: image.packagePath, stage: "正在下载（\(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)) / \(image.formattedSize)）...",
+                         fraction: min(0.85, Double(total) / Double(max(1, image.sizeBytes)) * 0.85),
+                         downloadedBytes: total, totalBytes: image.sizeBytes))
+        guard total == image.sizeBytes else {
+            throw SystemImageInstallerError.downloadFailed("下载未完成（收到 \(total) 字节，预期 \(image.sizeBytes) 字节）")
+        }
+        return part
     }
 
     func installArchive(_ zipURL: URL, image: RemoteSystemImage, sdkRoot: String,
@@ -261,6 +379,12 @@ public final class SystemImageInstaller: Sendable {
             if chunk.isEmpty { break }
             hasher.update(data: chunk)
         }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func sha1Hex(_ data: Data) -> String {
+        var hasher = Insecure.SHA1()
+        hasher.update(data: data)
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 

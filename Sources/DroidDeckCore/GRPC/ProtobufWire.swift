@@ -31,6 +31,14 @@ public struct ProtoWriter: Sendable {
         data.append(value)
     }
 
+    /// Encodes a protobuf fixed64 field. Used by the emulator controller's
+    /// GPS state, whose latitude/longitude/altitude values are doubles.
+    public mutating func field(_ number: Int, double value: Double) {
+        appendVarint(UInt64((number << 3) | 1))
+        var bits = value.bitPattern.littleEndian
+        withUnsafeBytes(of: &bits) { data.append(contentsOf: $0) }
+    }
+
     public mutating func field(_ number: Int, message value: Data) {
         field(number, bytes: value)
     }
@@ -152,4 +160,31 @@ public enum EmulatorProto {
     }
 
     public struct ClipData: Sendable, Equatable { public var text: String; public init(text: String) { self.text=text }; public var encoded: Data { var w=ProtoWriter(); if !text.isEmpty { w.field(1,string: text) }; return w.data } }
+
+    public struct GpsState: Sendable, Equatable {
+        public var latitude: Double
+        public var longitude: Double
+        public var altitude: Double
+        public init(latitude: Double, longitude: Double, altitude: Double = 0) {
+            self.latitude = latitude; self.longitude = longitude; self.altitude = altitude
+        }
+        init?(coordinates: String) {
+            let parts = coordinates.split(separator: ",", omittingEmptySubsequences: false)
+                .map { Double($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            guard (2...3).contains(parts.count), let lat = parts[0], let lon = parts[1],
+                  (-90...90).contains(lat), (-180...180).contains(lon) else { return nil }
+            let alt: Double? = parts.count == 3 ? parts[2] : 0
+            guard let alt, alt.isFinite else { return nil }
+            self.init(latitude: lat, longitude: lon, altitude: alt)
+        }
+
+        public var encoded: Data {
+            var w = ProtoWriter()
+            // emulator_controller.proto: 1 is passiveUpdate, 4 and 5 are speed and bearing.
+            w.field(2, double: latitude)
+            w.field(3, double: longitude)
+            w.field(6, double: altitude)
+            return w.data
+        }
+    }
 }

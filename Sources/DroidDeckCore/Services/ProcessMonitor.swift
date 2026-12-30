@@ -8,7 +8,17 @@ public struct ProcessSnapshot: Sendable {
     public let hostStats: HostStats
 }
 
-public final class ProcessMonitor: Sendable {
+public final class ProcessMonitor: @unchecked Sendable {
+    /// A successful boot check is stable for the lifetime of a process. Keep the
+    /// process identity with the result so a reused serial or PID is checked again.
+    private struct BootEntry {
+        let pid: Int32
+        let started: UInt64?
+        let ready: Bool
+    }
+    private let bootLock = NSLock()
+    private var bootCache = [String: BootEntry]()
+
     public init() {}
 
     public func poll(adbPath: String) async -> ProcessSnapshot {
@@ -56,14 +66,25 @@ public final class ProcessMonitor: Sendable {
 
         // Check sys.boot_completed concurrently for online emulator serials
         var bootCompleted = Set<String>()
-        let activeSerials = processes.compactMap { proc -> String? in
-            guard proc.port > 0 else { return nil }
+        var activeBySerial = [String: RunningProcessInfo]()
+        for proc in processes where proc.port > 0 {
             let serial = "emulator-\(proc.port)"
-            return adbStates[serial] == "device" ? serial : nil
+            if adbStates[serial] == "device" { activeBySerial[serial] = proc }
         }
+        let activeSerials = Array(activeBySerial.keys)
+        let cachedReady: Set<String> = bootLock.withLock {
+            // Drop entries for exited, offline, or replaced processes.
+            bootCache = bootCache.filter { serial, entry in
+                guard let proc = activeBySerial[serial] else { return false }
+                return proc.pid == entry.pid && proc.started == entry.started
+            }
+            return Set(activeSerials.filter { serial in bootCache[serial]?.ready == true })
+        }
+        bootCompleted.formUnion(cachedReady)
 
-        await withTaskGroup(of: (String, Bool).self) { group in
-            for serial in activeSerials {
+        await withTaskGroup(of: (String, Int32, UInt64?, Bool).self) { group in
+            for serial in activeSerials where !cachedReady.contains(serial) {
+                let proc = activeBySerial[serial]!
                 group.addTask {
                     let res = await ShellRunner.run(
                         executable: adbPath,
@@ -71,11 +92,12 @@ public final class ProcessMonitor: Sendable {
                         timeoutSeconds: 3
                     )
                     let ready = res.succeeded && res.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
-                    return (serial, ready)
+                    return (serial, proc.pid, proc.started, ready)
                 }
             }
-            for await (serial, ready) in group where ready {
-                bootCompleted.insert(serial)
+            for await (serial, pid, started, ready) in group {
+                bootLock.withLock { bootCache[serial] = BootEntry(pid: pid, started: started, ready: ready) }
+                if ready { bootCompleted.insert(serial) }
             }
         }
 
@@ -158,10 +180,13 @@ public final class ProcessMonitor: Sendable {
             ["-nP", "-a", "-p", "\(process.pid)", "-iTCP:\(process.port + 1)", "-sTCP:LISTEN", "-Fn"], timeoutSeconds: 3)
         guard listener.succeeded else { return false }
         let result = await ShellRunner.run(executable: adbPath,
-            arguments: ["-s", "emulator-\(process.port)", "shell", "getprop", "ro.kernel.qemu.avd_name"],
+            arguments: ["-s", "emulator-\(process.port)", "shell",
+                        "getprop ro.kernel.qemu.avd_name; getprop ro.boot.qemu.avd_name"],
             timeoutSeconds: 3)
-        return result.succeeded && result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == process.avdId
-            && current(process)
+        let names = result.stdout
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return result.succeeded && names.contains(process.avdId) && current(process)
     }
 
     public static func parseADBDevices(from adbOutput: String) -> [String: String] {
@@ -186,5 +211,14 @@ public final class ProcessMonitor: Sendable {
     private static func hasStandaloneFlag(_ flag: String, in command: String) -> Bool {
         let tokens = command.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         return tokens.contains(flag)
+    }
+}
+
+private extension NSLock {
+    @discardableResult
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock()
+        defer { unlock() }
+        return try body()
     }
 }

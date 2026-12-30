@@ -33,11 +33,18 @@ public final class EmulatorController: Sendable {
     private let avdStore: AVDStore
     private let processMonitor: ProcessMonitor
     private let logs: URL
+    public let magiskRoot: MagiskRootService
 
-    public init(avdStore: AVDStore, processMonitor: ProcessMonitor, logs: URL = EmulatorController.logDirectoryURL()) {
+    public init(
+        avdStore: AVDStore,
+        processMonitor: ProcessMonitor,
+        logs: URL = EmulatorController.logDirectoryURL(),
+        magiskRoot: MagiskRootService = MagiskRootService()
+    ) {
         self.logs = logs
         self.avdStore = avdStore
         self.processMonitor = processMonitor
+        self.magiskRoot = magiskRoot
     }
 
     public static func logDirectoryURL() -> URL {
@@ -59,7 +66,8 @@ public final class EmulatorController: Sendable {
         instance: EmulatorInstance,
         port: Int,
         headless: Bool,
-        nativePlayerEnabled: Bool = true
+        nativePlayerEnabled: Bool = true,
+        managedRootRamdiskPath: String? = nil
     ) -> [String] {
         var args: [String] = [
             "-avd", instance.config.avdId,
@@ -71,6 +79,11 @@ public final class EmulatorController: Sendable {
            !instance.profile.customRamdiskPath.isEmpty,
            FileManager.default.fileExists(atPath: instance.profile.customRamdiskPath) {
             args.append(contentsOf: ["-ramdisk", instance.profile.customRamdiskPath])
+        } else if instance.profile.rootEnabled,
+                  let managedPath = managedRootRamdiskPath,
+                  !managedPath.isEmpty,
+                  FileManager.default.fileExists(atPath: managedPath) {
+            args.append(contentsOf: ["-ramdisk", managedPath])
         }
 
         if instance.profile.useKeycodeForwarding {
@@ -79,6 +92,8 @@ public final class EmulatorController: Sendable {
 
         if instance.profile.noSnapshot {
             args.append("-no-snapshot")
+        } else if instance.profile.rootEnabled, managedRootRamdiskPath != nil {
+            args.append("-no-snapshot-load")
         }
         if instance.profile.noBootAnim {
             args.append("-no-boot-anim")
@@ -88,6 +103,13 @@ public final class EmulatorController: Sendable {
         }
         if instance.profile.noAudio {
             args.append("-no-audio")
+        }
+        if instance.profile.proxyEnabled {
+            let host = instance.profile.proxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            let port = instance.profile.proxyPort
+            if !host.isEmpty, (1...65535).contains(port) {
+                args.append(contentsOf: ["-http-proxy", "\(host):\(port)"])
+            }
         }
         let nativePlayer = Self.usesNativeWindow(instance, enabled: nativePlayerEnabled)
         if headless || nativePlayer {
@@ -125,6 +147,13 @@ public final class EmulatorController: Sendable {
         guard (5554...5680).contains(instance.profile.preferredPort), instance.profile.preferredPort.isMultiple(of: 2) else {
             throw EmulatorControllerError.sdkEnvironment("请在实例设置中选择 5554 至 5680 之间的偶数端口。")
         }
+        if instance.profile.proxyEnabled {
+            let host = instance.profile.proxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !host.isEmpty, host.range(of: #"^[A-Za-z0-9._:-]+$"#, options: .regularExpression) != nil,
+                  (1...65535).contains(instance.profile.proxyPort) else {
+                throw EmulatorControllerError.sdkEnvironment("HTTP 代理地址或端口无效，请检查实例代理设置。")
+            }
+        }
         if let bytes = availableBytes(instance.avdDirPath), bytes < 5_000_000_000 {
             let mb = max(0, bytes / 1_000_000)
             throw EmulatorControllerError.sdkEnvironment("实例所在磁盘仅剩 \(mb) MB，请释放空间至至少 5 GB 后重试（\(instance.avdDirPath)）。")
@@ -136,7 +165,8 @@ public final class EmulatorController: Sendable {
         instance: EmulatorInstance,
         headless: Bool,
         settings: GlobalSettings,
-        activePorts: Set<Int>
+        activePorts: Set<Int>,
+        skipManagedRoot: Bool = false
     ) async throws -> (port: Int, pid: Int32) {
         let runtime = EngineRuntimeResolver.resolve(settings: settings)
         let environment = try Self.preflight(instance, headless: headless, settings: settings, runtime: runtime)
@@ -144,6 +174,21 @@ public final class EmulatorController: Sendable {
         let adbPath = environment.adbPath
         let imageSDKRoot = environment.sdkRoot
         EngineRuntimeResolver.ensureValidSDKRootLayout(sdkRoot: imageSDKRoot, runtime: runtime)
+
+        let managedRootRamdiskPath: String?
+        if !skipManagedRoot, !instance.profile.useCustomRamdisk, instance.profile.rootEnabled,
+           let stock = MagiskRootService.resolveStockRamdiskPath(
+               for: instance.config.systemImageRelPath,
+               settings: settings,
+               runtime: runtime
+           ) {
+            managedRootRamdiskPath = magiskRoot.cachedPatchedRamdiskPath(
+                for: instance.config.systemImageRelPath,
+                stockRamdiskPath: stock
+            )
+        } else {
+            managedRootRamdiskPath = nil
+        }
 
         let nativePlayer = Self.usesNativeWindow(instance, enabled: settings.nativePlayerEnabled)
         let snapshot = await processMonitor.poll(adbPath: adbPath)
@@ -160,7 +205,8 @@ public final class EmulatorController: Sendable {
         }
         // QEMU arbitrates ownership. A missing ps row is not proof that a disk lock is stale.
         let args = buildLaunchArguments(instance: instance, port: targetPort, headless: headless,
-                                        nativePlayerEnabled: settings.nativePlayerEnabled)
+                                        nativePlayerEnabled: settings.nativePlayerEnabled,
+                                        managedRootRamdiskPath: managedRootRamdiskPath)
         let adbDir = URL(fileURLWithPath: adbPath).deletingLastPathComponent().path
         let emuDir = URL(fileURLWithPath: emuPath).deletingLastPathComponent().path
         let env: [String: String] = [
@@ -182,12 +228,27 @@ public final class EmulatorController: Sendable {
         }
         await LaunchPorts.shared.finish(avd: instance.id, lease: lease, launched: true)
 
+        let process = RunningProcessInfo(pid: child, ppid: 0, avdId: instance.id, port: targetPort,
+                                         isHeadless: headless || nativePlayer, rssMB: 0, cpuPercent: 0,
+                                         commandLine: args.joined(separator: " "))
+
+        // Kick off background post-boot Magisk Manager & /data/adb/magisk provisioning
+        if managedRootRamdiskPath != nil {
+            let rootService = magiskRoot
+            let abi = instance.config.abiType
+            Task.detached(priority: .utility) {
+                await Self.waitForBootAndProvisionMagisk(
+                    adbPath: adbPath,
+                    process: process,
+                    abi: abi,
+                    rootService: rootService
+                )
+            }
+        }
+
         // Kick off background post-boot launcher if autoLaunchPackage is configured
         let pkg = instance.profile.autoLaunchPackage.trimmingCharacters(in: .whitespacesAndNewlines)
         if pkg.range(of: #"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*$"#, options: .regularExpression) != nil {
-            let process = RunningProcessInfo(pid: child, ppid: 0, avdId: instance.id, port: targetPort,
-                                             isHeadless: headless || nativePlayer, rssMB: 0, cpuPercent: 0,
-                                             commandLine: args.joined(separator: " "))
             Task.detached(priority: .utility) {
                 await Self.waitForBootAndLaunchPackage(adbPath: adbPath, process: process, packageName: pkg)
             }
@@ -295,11 +356,16 @@ public final class EmulatorController: Sendable {
 
     }
 
-    private static func waitForBootAndLaunchPackage(adbPath: String, process: RunningProcessInfo, packageName: String) async {
+    public static func waitForBootCompleted(
+        adbPath: String,
+        process: RunningProcessInfo,
+        maxAttempts: Int = 90
+    ) async -> Bool {
         let serial = "emulator-\(process.port)"
-        for _ in 0..<90 {
+        for _ in 0..<maxAttempts {
+            if Task.isCancelled { return false }
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard ProcessMonitor.current(process) else { return }
+            guard ProcessMonitor.current(process) else { return false }
             let state = await ShellRunner.run(
                 executable: adbPath,
                 arguments: ["-s", serial, "get-state"],
@@ -314,14 +380,38 @@ public final class EmulatorController: Sendable {
                 timeoutSeconds: 3
             )
             if boot.succeeded, boot.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
-                guard await ProcessMonitor.matchesGuest(process, adbPath: adbPath) else { return }
-                _ = await ShellRunner.run(
-                    executable: adbPath,
-                    arguments: ["-s", serial, "shell", "monkey", "-p", packageName, "-c", "android.intent.category.LAUNCHER", "1"],
-                    timeoutSeconds: 8
-                )
-                return
+                return await ProcessMonitor.matchesGuest(process, adbPath: adbPath)
             }
         }
+        return false
+    }
+
+    private static func waitForBootAndProvisionMagisk(
+        adbPath: String,
+        process: RunningProcessInfo,
+        abi: String,
+        rootService: MagiskRootService
+    ) async {
+        guard await waitForBootCompleted(adbPath: adbPath, process: process) else { return }
+        guard let apkURL = rootService.cachedMagiskAPKURL() else { return }
+        let release = rootService.cachedMagiskRelease() ?? MagiskRootService.fallbackRelease
+        let serial = "emulator-\(process.port)"
+        try? await rootService.provisionMagiskEnvironment(
+            adbPath: adbPath,
+            serial: serial,
+            abi: abi,
+            apkURL: apkURL,
+            release: release
+        )
+    }
+
+    private static func waitForBootAndLaunchPackage(adbPath: String, process: RunningProcessInfo, packageName: String) async {
+        guard await waitForBootCompleted(adbPath: adbPath, process: process) else { return }
+        let serial = "emulator-\(process.port)"
+        _ = await ShellRunner.run(
+            executable: adbPath,
+            arguments: ["-s", serial, "shell", "monkey", "-p", packageName, "-c", "android.intent.category.LAUNCHER", "1"],
+            timeoutSeconds: 8
+        )
     }
 }

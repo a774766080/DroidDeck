@@ -134,24 +134,68 @@ struct KeyMappingStore {
         try? FileManager.default.removeItem(at: path)
     }
 
-    static func focusedPackage(_ dump: String) -> String? {
-        let lines = dump.split(whereSeparator: \.isNewline).filter {
-            $0.trimmingCharacters(in: .whitespaces).hasPrefix("mCurrentFocus=")
+    /// Returns whether this AVD has any application-specific mapping file.
+    /// `global.json` is intentionally excluded because it does not require
+    /// foreground-package polling.
+    func hasPerPackageMappings(avd: String) -> Bool {
+        guard avd.wholeMatch(of: #/[A-Za-z0-9_.-]+/#) != nil else { return false }
+        let directory = root.appendingPathComponent(avd, isDirectory: true)
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { return false }
+        return files.contains { url in
+            guard url.pathExtension.lowercased() == "json", url.lastPathComponent != "global.json" else { return false }
+            return (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
         }
-        guard lines.count == 1, let match = lines[0].firstMatch(of: #/\bu\d+\s+([a-zA-Z][a-zA-Z0-9_.]*)\//#)
-        else { return nil }
-        return String(match.1)
+    }
+
+    static func focusedPackage(_ dump: String) -> String? {
+        let lines = dump.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        func package(in line: String) -> String? {
+            guard !line.localizedCaseInsensitiveContains("statusbar"),
+                  !line.localizedCaseInsensitiveContains("notificationshade"),
+                  !line.localizedCaseInsensitiveContains("null") else { return nil }
+            // Android 7-15 commonly prints `u0 package/.Activity`, including
+            // inside ActivityRecord when mCurrentFocus is absent.
+            if let match = line.firstMatch(of: #/\bu\d+\s+([a-zA-Z][a-zA-Z0-9_.]*)\//#) {
+                return String(match.1)
+            }
+            if let match = line.firstMatch(of: #/\b([a-zA-Z][a-zA-Z0-9_.]*)\/[a-zA-Z][a-zA-Z0-9_.$]*/#) {
+                return String(match.1)
+            }
+            return nil
+        }
+        func uniquePackage(in selected: [String]) -> String? {
+            let packages = selected.compactMap { package(in: String($0)) }
+            let unique = Set(packages)
+            return unique.count == 1 ? unique.first : nil
+        }
+        let current = lines.filter { $0.hasPrefix("mCurrentFocus=") }
+        if let value = uniquePackage(in: current) { return value }
+        // Android 11+ may expose only mFocusedApp or mFocusedWindow. Use the
+        // fallback only when mCurrentFocus had no valid application candidate.
+        let fallback = lines.filter { line in
+            line.hasPrefix("mFocusedApp=") || line.hasPrefix("mFocusedWindow=")
+        }
+        return uniquePackage(in: fallback)
     }
 
     static func foreground(process: RunningProcessInfo, adbPath: String) async throws -> String {
         guard await ProcessMonitor.matchesGuest(process, adbPath: adbPath) else { throw MappingError.identity }
         try Task.checkCancellation()
-        let result = await ShellRunner.run(executable: adbPath, arguments: [
-            "-s", "emulator-\(process.port)", "shell", "dumpsys", "window", "windows"
-        ], timeoutSeconds: 2)
-        guard result.succeeded, ProcessMonitor.current(process), let name = focusedPackage(result.stdout)
-        else { throw MappingError.identity }
-        return name
+        let serial = "emulator-\(process.port)"
+        let commands = [
+            ["-s", serial, "shell", "dumpsys", "window", "windows"],
+            ["-s", serial, "shell", "dumpsys", "window"]
+        ]
+        for (index, arguments) in commands.enumerated() {
+            let result = await ShellRunner.run(executable: adbPath, arguments: arguments, timeoutSeconds: 2)
+            guard result.succeeded, ProcessMonitor.current(process) else { throw MappingError.identity }
+            if let name = focusedPackage(result.stdout) { return name }
+            // The second form is a compatibility fallback for Android 11+ where
+            // some builds omit the detailed `windows` section.
+            if index == 0 { continue }
+        }
+        throw MappingError.identity
     }
 }
 

@@ -699,7 +699,14 @@ public final class AVDStore: @unchecked Sendable {
     }
 
     public static func renderFreshConfigINI(_ config: AVDConfig) -> String {
-        """
+        let image = config.systemImageRelPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let components = image.split(separator: "/", omittingEmptySubsequences: true)
+        let api = components.first(where: { $0.hasPrefix("android-") }).flatMap { Int($0.dropFirst("android-".count)) }
+            ?? Int(config.target.replacingOccurrences(of: "android-", with: "")) ?? 25
+        let apiIndex = components.firstIndex(where: { $0.hasPrefix("android-") })
+        let tag = apiIndex.flatMap { idx in components.indices.contains(idx + 1) ? String(components[idx + 1]) : nil } ?? "default"
+        let heap = api >= 33 ? 512 : (api >= 30 ? 384 : 256)
+        return """
         AvdId = \(config.avdId)
         avd.ini.displayname = \(config.displayName)
         abi.type = \(config.abiType)
@@ -715,11 +722,11 @@ public final class AVDStore: @unchecked Sendable {
         hw.mainKeys = no
         disk.dataPartition.size = \(config.dataPartitionBytes)
         image.sysdir.1 = \(config.systemImageRelPath)
-        tag.id = default
-        tag.display = Default
-        vm.heapSize = 256
+        tag.id = \(tag)
+        tag.display = \(tag == "default" ? "Default" : tag.replacingOccurrences(of: "_", with: " ").capitalized)
+        vm.heapSize = \(heap)
         showDeviceFrame = no
-        """ + "\n"
+        """
     }
 
     public static func renderFreshAVDConf(enforceKeycodeForwarding: Bool, pauseWhenMinimized: Bool) -> String {
@@ -728,7 +735,7 @@ public final class AVDStore: @unchecked Sendable {
         mic\\available=false
         set\\enforceKeycodeForwarding=\(enforceKeycodeForwarding ? "true" : "false")
         set\\pauseAvdWhenMinimized=\(pauseWhenMinimized ? "true" : "false")
-        """ + "\n"
+        """
     }
 
     public static func renderFreshEmulatorUserINI(x: Int, y: Int) -> String {

@@ -17,6 +17,17 @@ struct SyncPoint: Equatable, Sendable {
     }
 }
 
+struct SynchronizerHumanization: Equatable, Sendable {
+    var enabled = false
+    var jitterPixels = 2
+    var maxDelayMilliseconds = 0
+    init(enabled: Bool = false, jitterPixels: Int = 2, maxDelayMilliseconds: Int = 0) {
+        self.enabled = enabled
+        self.jitterPixels = max(0, min(6, jitterPixels))
+        self.maxDelayMilliseconds = max(0, min(80, maxDelayMilliseconds))
+    }
+}
+
 /// Routes one normalized touch gesture to a selected set of emulator windows.
 /// Each target keeps its own geometry, allowing portrait and landscape instances
 /// to participate in the same gesture without sharing a pixel coordinate space.
@@ -32,6 +43,7 @@ final class MultiInstanceSynchronizer {
     private let pointerOwner = UUID()
 
     private(set) var isPaused = false
+    var humanization = SynchronizerHumanization()
 
     var targetIDs: [String] { targets.keys.sorted() }
     var activeTargetIDs: [String] { targetIDs.filter { targets[$0]?.input.ownsPointer(pointerOwner) == true } }
@@ -101,7 +113,7 @@ final class MultiInstanceSynchronizer {
         for id in targetIDs {
             guard let target = targets[id], target.enabled,
                   let pixel = point.pixel(for: target.geometry) else { continue }
-            target.input.down(pixel, owner: pointerOwner)
+            dispatchTouch(pixel, target: target, down: true)
         }
     }
 
@@ -110,13 +122,65 @@ final class MultiInstanceSynchronizer {
         for id in activeTargetIDs {
             guard let target = targets[id], target.enabled,
                   let pixel = point.pixel(for: target.geometry) else { continue }
-            target.input.drag(pixel, owner: pointerOwner)
+            dispatchTouch(pixel, target: target, down: false)
         }
     }
 
     func end(at point: SyncPoint? = nil) {
         if let point { move(to: point) }
         releaseAll()
+    }
+
+    /// Broadcasts a key event to all enabled targets. Navigation keys use the
+    /// emulator key names (Back, Home, AppSwitch, etc.) and follow the same
+    /// routing as regular keyboard input.
+    func broadcastKey(_ key: String) {
+        guard !isPaused, !key.isEmpty else { return }
+        for target in enabledTargets { target.input.key(key) }
+    }
+
+    func broadcastText(_ text: String) {
+        guard !isPaused, !text.isEmpty else { return }
+        for target in enabledTargets { target.input.text(text) }
+    }
+
+    func broadcastPaste(_ text: String) {
+        guard !isPaused, !text.isEmpty else { return }
+        for target in enabledTargets { target.input.paste(text) }
+    }
+
+    func broadcastScroll(from start: SyncPoint, to end: SyncPoint) {
+        guard !isPaused else { return }
+        for target in enabledTargets {
+            guard let a = start.pixel(for: target.geometry), let b = end.pixel(for: target.geometry) else { continue }
+            target.input.scroll(from: a, to: b)
+        }
+    }
+
+    private var enabledTargets: [Target] {
+        targetIDs.compactMap { id in
+            guard let target = targets[id], target.enabled else { return nil }
+            return target
+        }
+    }
+
+    private func dispatchTouch(_ pixel: TouchPixel, target: Target, down: Bool) {
+        let adjusted = humanized(pixel, geometry: target.geometry)
+        let send = { [pointerOwner] in
+            if down { target.input.down(adjusted, owner: pointerOwner) }
+            else { target.input.drag(adjusted, owner: pointerOwner) }
+        }
+        guard humanization.enabled, humanization.maxDelayMilliseconds > 0 else { send(); return }
+        let delay = UInt64(Int.random(in: 0...humanization.maxDelayMilliseconds)) * 1_000_000
+        Task { try? await Task.sleep(nanoseconds: delay); send() }
+    }
+
+    private func humanized(_ point: TouchPixel, geometry: PlayerGeometry) -> TouchPixel {
+        guard humanization.enabled, humanization.jitterPixels > 0 else { return point }
+        let amount = humanization.jitterPixels
+        let x = min(geometry.width - 1, max(0, Int(point.x) + Int.random(in: -amount...amount)))
+        let y = min(geometry.height - 1, max(0, Int(point.y) + Int.random(in: -amount...amount)))
+        return TouchPixel(x, y)
     }
 
     /// Releases only the synchronizer's primary touch slot. Other mapped keys

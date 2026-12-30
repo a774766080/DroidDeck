@@ -6,6 +6,13 @@ public struct CommandResult: Sendable {
     public let stderr: String
 
     public var succeeded: Bool { exitCode == 0 }
+
+    public var combinedOutput: String {
+        [stdout, stderr]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
 }
 
 public enum ShellRunner {
@@ -14,6 +21,7 @@ public enum ShellRunner {
         executable: String,
         arguments: [String] = [],
         environment: [String: String]? = nil,
+        currentDirectoryURL: URL? = nil,
         timeoutSeconds: TimeInterval = 30
     ) async -> CommandResult {
         await withCheckedContinuation { continuation in
@@ -22,6 +30,7 @@ public enum ShellRunner {
                     executable: executable,
                     arguments: arguments,
                     environment: environment,
+                    currentDirectoryURL: currentDirectoryURL,
                     timeoutSeconds: timeoutSeconds
                 )
                 continuation.resume(returning: result)
@@ -33,11 +42,15 @@ public enum ShellRunner {
         executable: String,
         arguments: [String] = [],
         environment: [String: String]? = nil,
+        currentDirectoryURL: URL? = nil,
         timeoutSeconds: TimeInterval = 30
     ) -> CommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let currentDirectoryURL {
+            process.currentDirectoryURL = currentDirectoryURL
+        }
         if let environment {
             var merged = ProcessInfo.processInfo.environment
             for (k, v) in environment {

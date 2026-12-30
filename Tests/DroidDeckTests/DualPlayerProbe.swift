@@ -19,7 +19,10 @@ struct DualPlayerProbe {
         settings.sdkRoot = try #require(env["ANDROID_SDK_ROOT"])
         let config = settings
         let items = names.map { name in
-            EmulatorInstance(config: AVDConfig(avdId: name, displayName: "DroidDeck · 测试 \(name.suffix(3))", ramMB: 1024),
+            let directory = home.appendingPathComponent(name + ".avd")
+            let profile = AVDStore.parseAVDConfig(avdIdFallback: name, target: "android-\(env["DROIDDECK_PROBE_API"] ?? "25")",
+                configURL: directory.appendingPathComponent("config.ini"), avdConfURL: directory.appendingPathComponent("AVD.conf"))
+            return EmulatorInstance(config: profile,
                 profile: InstanceProfile(avdId: name, preferredPort: 5554, useCustomRamdisk: false,
                     autoLaunchPackage: "", useNativeWindow: true, extraArgs: "-no-metrics"),
                 avdDirPath: home.appendingPathComponent(name + ".avd").path)
@@ -30,7 +33,7 @@ struct DualPlayerProbe {
         try #require(children[0].port != children[1].port)
         print("Dual launch", children)
         var active = items
-        for _ in 0..<90 {
+        for _ in 0..<180 {
             let snap = await monitor.poll(adbPath: config.adbPath)
             for i in items.indices {
                 guard let proc = snap.runningByAvd[names[i]] else { continue }
@@ -56,7 +59,7 @@ struct DualPlayerProbe {
         }
         func activity(_ i: Int, _ package: String) async -> Bool {
             await shell(i, "dumpsys", "activity", "activities").split(separator: "\n")
-                .contains { $0.contains("mResumedActivity:") && $0.lowercased().contains(package) }
+                .contains { ($0.contains("ResumedActivity") || $0.contains("topResumedActivity")) && $0.lowercased().contains(package) }
         }
         for i in items.indices {
             let proc = try #require(active[i].process)

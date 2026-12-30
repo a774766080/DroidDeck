@@ -1,4 +1,4 @@
-"""Create a disposable, permission-free base APK and split for the API 25 probe.
+"""Create a disposable, permission-free base APK and split for the ARM64 probes.
 
 The SDK used for DroidDeck has no build-tools. Encode only the binary XML
 chunks for <manifest package="..."><application android:hasCode="false"/>
@@ -34,8 +34,8 @@ def string_pool(strings):
 
 
 none = 0xFFFFFFFF
-strings = ["hasCode", "android", "http://schemas.android.com/apk/res/android",
-           "manifest", "package", "com.droiddeck.probe", "application", "split", "config.test"]
+strings = ["hasCode", "minSdkVersion", "targetSdkVersion", "android", "http://schemas.android.com/apk/res/android",
+           "manifest", "package", "com.droiddeck.probe", "application", "split", "config.test", "uses-sdk"]
 
 
 def node(kind, body):
@@ -47,17 +47,20 @@ def element(name, attributes, children=b""):
     return node(0x102, extension + b"".join(attributes)) + children + node(0x103, words(none, name))
 
 
-app = element(6, [words(2, 0, none, 0x12000008, 0)])  # hasCode = false
+# Android 15 requires target SDK >= 24. Keep this resource-free fixture
+# compatible with API 25 guests and JDK v1 signing.
+sdk = element(11, [words(4, 1, none, 0x10000008, 24), words(4, 2, none, 0x10000008, 24)])
+app = element(8, [words(4, 0, none, 0x12000008, 0)])  # hasCode = false
 args = ["-keystore", str(key), "-storepass", "disposable"]
 subprocess.run(["keytool", "-genkeypair", *args, "-alias", "probe", "-keyalg", "RSA",
                 "-keysize", "2048", "-validity", "2", "-dname", "CN=DroidDeck Probe"], check=True)
 for destination in (apk, work / "split.apk"):
-    attrs = [words(none, 4, 5, 0x03000008, 5)]
+    attrs = [words(none, 6, 7, 0x03000008, 7)]
     if destination != apk:
-        attrs.append(words(none, 7, 8, 0x03000008, 8))  # split="config.test"
-    manifest = element(3, attrs, app)
-    xml = chunk(3, b"", string_pool(strings) + chunk(0x180, b"", words(0x0101000C))
-                + node(0x100, words(1, 2)) + manifest + node(0x101, words(1, 2)))
+        attrs.append(words(none, 9, 10, 0x03000008, 10))  # split="config.test"
+    manifest = element(5, attrs, sdk + app)
+    xml = chunk(3, b"", string_pool(strings) + chunk(0x180, b"", words(0x0101000C, 0x0101020C, 0x01010270))
+                + node(0x100, words(3, 4)) + manifest + node(0x101, words(3, 4)))
     with zipfile.ZipFile(destination, "x") as archive:
         archive.writestr("AndroidManifest.xml", xml)
     subprocess.run(["jarsigner", *args, str(destination), "probe"], check=True)

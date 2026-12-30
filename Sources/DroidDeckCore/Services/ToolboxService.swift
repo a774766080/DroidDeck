@@ -1,8 +1,187 @@
 import AppKit
 import Foundation
 
+public enum ToolboxArchiveError: LocalizedError, Equatable {
+    case unsupportedType
+    case emptyArchive
+    case unsafePath(String)
+    case noAPK
+    case invalidFile
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedType: return "仅支持 .xapk 或 .apks 安装包。"
+        case .emptyArchive: return "安装包为空。"
+        case .unsafePath(let path): return "安装包包含不安全路径：\(path)"
+        case .noAPK: return "安装包内没有 APK 文件。"
+        case .invalidFile: return "文件不存在或不是普通文件。"
+        }
+    }
+}
+
+public struct ArchiveInstallPlan: Equatable, Sendable {
+    public let archive: URL
+    public let apkEntries: [String]
+    public let obbEntries: [String]
+    public init(archive: URL, apkEntries: [String], obbEntries: [String]) {
+        self.archive = archive; self.apkEntries = apkEntries; self.obbEntries = obbEntries
+    }
+}
+
+public struct FileTransferResult: Sendable {
+    public let success: Bool
+    public let remotePath: String
+    public let message: String
+}
+
 public final class ToolboxService: Sendable {
     public init() {}
+
+    /// Validates archive member names before extraction. Keeping this pure
+    /// makes path traversal protection testable without invoking unzip.
+    public static func archiveInstallPlan(archiveURL: URL, entries: [String]) throws -> ArchiveInstallPlan {
+        let ext = archiveURL.pathExtension.lowercased()
+        guard ext == "xapk" || ext == "apks" else { throw ToolboxArchiveError.unsupportedType }
+        guard archiveURL.isFileURL else { throw ToolboxArchiveError.invalidFile }
+        var apks: [String] = [], obb: [String] = []
+        for raw in entries {
+            let path = raw.replacingOccurrences(of: "\\", with: "/")
+            guard !path.isEmpty, !path.hasPrefix("/"), !path.split(separator: "/").contains(".."),
+                  !path.hasPrefix("~"), !path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+                throw ToolboxArchiveError.unsafePath(raw)
+            }
+            if path.lowercased().hasSuffix(".apk") { apks.append(path) }
+            if path.lowercased().hasPrefix("android/obb/") && !path.hasSuffix("/") { obb.append(path) }
+        }
+        guard !apks.isEmpty else { throw ToolboxArchiveError.noAPK }
+        return ArchiveInstallPlan(archive: archiveURL, apkEntries: apks.sorted(), obbEntries: obb.sorted())
+    }
+
+    /// Lists and validates a local XAPK/APKS archive, extracts it in a private
+    /// temporary directory, and installs every APK as one atomic split set.
+    public func installArchive(
+        archiveURL: URL, targets: [EmulatorInstance], adbPath: String
+    ) async -> [APKInstallResult] {
+        guard archiveURL.isFileURL,
+              FileManager.default.fileExists(atPath: archiveURL.path),
+              (try? archiveURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            return targets.map { APKInstallResult(avdId: $0.id, displayName: $0.config.displayName,
+                                                  success: false, message: ToolboxArchiveError.invalidFile.localizedDescription) }
+        }
+        let listing = await ShellRunner.run(executable: "/usr/bin/unzip", arguments: ["-Z1", archiveURL.path], timeoutSeconds: 30)
+        guard listing.succeeded else {
+            return targets.map { APKInstallResult(avdId: $0.id, displayName: $0.config.displayName,
+                                                  success: false, message: "无法读取安装包目录：\(listing.stderr)") }
+        }
+        let entries = listing.stdout.split(whereSeparator: \.isNewline).map(String.init)
+        // `unzip` will materialize symlinks during extraction. Reject them up
+        // front using zipinfo's long listing so an archive cannot redirect a
+        // staging path outside the private temporary directory.
+        let details = await ShellRunner.run(executable: "/usr/bin/zipinfo", arguments: ["-l", archiveURL.path], timeoutSeconds: 30)
+        guard details.succeeded else {
+            return targets.map { APKInstallResult(avdId: $0.id, displayName: $0.config.displayName,
+                                                  success: false, message: "无法验证安装包目录：\(details.stderr)") }
+        }
+        let hasSymlink = details.stdout.split(whereSeparator: \.isNewline).contains { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            return trimmed.hasPrefix("l") || trimmed.contains(" -> ")
+        }
+        if hasSymlink {
+            return targets.map { APKInstallResult(avdId: $0.id, displayName: $0.config.displayName,
+                                                  success: false, message: "安装包包含符号链接，已拒绝。") }
+        }
+        let plan: ArchiveInstallPlan
+        do { plan = try Self.archiveInstallPlan(archiveURL: archiveURL, entries: entries) }
+        catch {
+            return targets.map { APKInstallResult(avdId: $0.id, displayName: $0.config.displayName,
+                                                  success: false, message: error.localizedDescription) }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("DroidDeck-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        catch { return targets.map { APKInstallResult(avdId: $0.id, displayName: $0.config.displayName, success: false, message: error.localizedDescription) } }
+        let extracted = await ShellRunner.run(executable: "/usr/bin/unzip", arguments: ["-q", "-o", archiveURL.path, "-d", dir.path], timeoutSeconds: 120)
+        guard extracted.succeeded else {
+            return targets.map { APKInstallResult(avdId: $0.id, displayName: $0.config.displayName, success: false, message: extracted.stderr) }
+        }
+        let rootComponents = dir.resolvingSymlinksInPath().pathComponents
+        let urls = plan.apkEntries.map { dir.appendingPathComponent($0) }
+        guard urls.allSatisfy({
+            let resolved = $0.resolvingSymlinksInPath()
+            return resolved.pathComponents.starts(with: rootComponents) &&
+                FileManager.default.fileExists(atPath: resolved.path)
+        }) else {
+            return targets.map { APKInstallResult(avdId: $0.id, displayName: $0.config.displayName,
+                                                  success: false, message: "安装包包含越界或缺失的 APK 文件。") }
+        }
+        let results = await installAPK(apkURLs: urls, targets: targets, adbPath: adbPath)
+        // XAPK may carry expansion files. Push them only after the split APK
+        // install succeeds, preserving the Android/obb directory structure.
+        var finalResults = results
+        if !plan.obbEntries.isEmpty {
+            for target in targets where finalResults.first(where: { $0.avdId == target.id })?.success == true {
+                guard let serial = target.state.adbSerial else {
+                    if let index = finalResults.firstIndex(where: { $0.avdId == target.id }) {
+                        let old = finalResults[index]
+                        finalResults[index] = APKInstallResult(avdId: old.avdId, displayName: old.displayName,
+                                                               success: false,
+                                                               message: "APK 已安装，但无法核对 OBB 推送目标。",
+                                                               details: old.details)
+                    }
+                    continue
+                }
+                var obbFailed = false
+                for entry in plan.obbEntries {
+                    let source = dir.appendingPathComponent(entry)
+                    guard source.resolvingSymlinksInPath().pathComponents.starts(with: rootComponents) else { continue }
+                    let relative = String(entry.dropFirst("Android/obb/".count))
+                    let destination = "/sdcard/Android/obb/\(relative)"
+                    let pushed = await ShellRunner.run(executable: adbPath,
+                                              arguments: ["-s", serial, "push", source.path, destination],
+                                              timeoutSeconds: 120)
+                    if !pushed.succeeded { obbFailed = true }
+                }
+                if obbFailed, let index = finalResults.firstIndex(where: { $0.avdId == target.id }) {
+                    let old = finalResults[index]
+                    finalResults[index] = APKInstallResult(avdId: old.avdId, displayName: old.displayName,
+                                                           success: false,
+                                                           message: "APK 已安装，但 OBB 数据推送失败，请重试。",
+                                                           details: old.details)
+                }
+            }
+        }
+        return finalResults
+    }
+
+    public func pushFile(
+        fileURL: URL, to target: EmulatorInstance, adbPath: String, remoteDirectory: String = "/sdcard/Download"
+    ) async -> FileTransferResult {
+        guard let safeDirectory = Self.sanitizeRemoteDirectory(remoteDirectory) else {
+            return FileTransferResult(success: false, remotePath: remoteDirectory, message: "共享目录必须位于 /sdcard 下。")
+        }
+        guard fileURL.isFileURL, FileManager.default.fileExists(atPath: fileURL.path),
+              target.state.bootCompleted, let serial = target.state.adbSerial,
+              let process = target.process, process.pid == target.state.pid,
+              process.port == target.state.activePort, process.avdId == target.id,
+              await ProcessMonitor.matchesGuest(process, adbPath: adbPath) else {
+            return FileTransferResult(success: false, remotePath: remoteDirectory, message: "无法核对目标实例或文件。")
+        }
+        let remote = safeDirectory.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/" + fileURL.lastPathComponent
+        let destination = "/" + remote
+        let pushed = await ShellRunner.run(executable: adbPath, arguments: ["-s", serial, "push", fileURL.path, destination], timeoutSeconds: 120)
+        guard pushed.succeeded else { return FileTransferResult(success: false, remotePath: destination, message: pushed.stderr) }
+        _ = await ShellRunner.run(executable: adbPath, arguments: ["-s", serial, "shell", "am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://\(destination)"], timeoutSeconds: 15)
+        return FileTransferResult(success: true, remotePath: destination, message: "文件已推送到 \(destination)")
+    }
+
+    public static func sanitizeRemoteDirectory(_ raw: String) -> String? {
+        guard !raw.isEmpty,
+              !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else { return nil }
+        let components = raw.split(separator: "/", omittingEmptySubsequences: true)
+        guard !components.contains(where: { $0 == "." || $0 == ".." }),
+              components.first == "sdcard" else { return nil }
+        return "/" + components.joined(separator: "/")
+    }
 
     // MARK: - Batch APK Installation
 

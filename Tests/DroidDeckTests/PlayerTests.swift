@@ -40,7 +40,128 @@ private actor FailingInputTransport: EmulatorTransport {
     func getClipboard() async throws -> String { throw TransportError.unavailable }
 }
 
+
+private actor ClipboardRecordingTransport: EmulatorTransport {
+    private(set) var inputs: [PlayerInput] = []
+    private(set) var clipboardWrites: [String] = []
+    nonisolated func close() {}
+    func status() async throws -> EmulatorStatus { throw TransportError.unavailable }
+    func screenshot() async throws -> EmulatorFrame { throw TransportError.noFrame }
+    func streamFrames(_ consume: @Sendable (EmulatorFrame) async throws -> Void) async throws {}
+    func send(_ events: [PlayerInput]) async throws { inputs += events }
+    func rotate(landscape: Bool) async throws {}
+    func setClipboard(_ text: String) async throws {
+        clipboardWrites.append(text)
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    func getClipboard() async throws -> String { "" }
+}
+
+private func playerTestFrame(width: Int, height: Int, rotation: Int = 0) throws -> EmulatorFrame {
+    var image = ProtoWriter()
+    image.field(1, message: EmulatorProto.ImageFormat(format: 1, width: Int32(width),
+        height: Int32(height), display: Int32(rotation)).encoded)
+    image.field(4, bytes: Data(repeating: 0, count: width * height * 4))
+    return try EmulatorFrame(image.data)
+}
+
 struct PlayerTests {
+    @Test("Unicode 文本走剪贴板粘贴，不依赖模拟器屏幕键盘")
+    @MainActor
+    func unicodePasteUsesClipboardShortcut() async throws {
+        let transport = RecordingTransport()
+        let queue = PlayerInputQueue(transport)
+        queue.paste("你好🙂")
+        for _ in 0..<80 {
+            if await transport.inputs.count >= 3 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        _ = await queue.finish()
+        #expect(await transport.inputs == [.keyDown("Control"), .key("v"), .keyUp("Control")])
+    }
+
+    @Test("有 ADB 粘贴回退时不再把 Ctrl+V 作为普通字符发送")
+    @MainActor
+    func pasteFallbackReplacesKeyboardShortcut() async throws {
+        let transport = RecordingTransport()
+        var fallbackCalls = 0
+        let queue = PlayerInputQueue(transport) {
+            fallbackCalls += 1
+        }
+        queue.paste("你好🙂")
+        for _ in 0..<80 where fallbackCalls == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        _ = await queue.finish()
+        #expect(fallbackCalls == 1)
+        #expect(await transport.inputs.isEmpty)
+    }
+
+    @Test("连续 Unicode 粘贴按调用顺序写入剪贴板，并完整释放 Control")
+    @MainActor
+    func pasteSequencePreservesOrder() async throws {
+        let transport = ClipboardRecordingTransport()
+        let queue = PlayerInputQueue(transport)
+        queue.paste("第一段🙂")
+        queue.paste("第二段中文")
+        for _ in 0..<200 {
+            let writes = await transport.clipboardWrites
+            let inputs = await transport.inputs
+            if writes.count == 2 && inputs.count >= 6 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        _ = await queue.finish()
+        #expect(await transport.clipboardWrites == ["第一段🙂", "第二段中文"])
+        #expect(await transport.inputs == [
+            .keyDown("Control"), .key("v"), .keyUp("Control"),
+            .keyDown("Control"), .key("v"), .keyUp("Control")
+        ])
+    }
+
+    @Test("零位移滚轮不注入伪触摸")
+    @MainActor
+    func zeroDistanceScrollIsIgnored() async throws {
+        let transport = RecordingTransport()
+        let queue = PlayerInputQueue(transport)
+        let point = TouchPixel(40, 80)
+        queue.scroll(from: point, to: point)
+        try await Task.sleep(for: .milliseconds(20))
+        _ = await queue.finish()
+        #expect(await transport.inputs.isEmpty)
+    }
+
+    @Test("旋转时释放已发送的多触点，避免残留按下状态")
+    @MainActor
+    func rotationReleasesPinchContacts() async throws {
+        _ = NSApplication.shared
+        let transport = RecordingTransport()
+        let queue = PlayerInputQueue(transport)
+        let canvas = NativePlayerCanvas(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        canvas.input = queue
+        try canvas.present(playerTestFrame(width: 4, height: 2))
+        queue.pinchBegin(center: TouchPixel(2, 1), width: 4, height: 2)
+        for _ in 0..<80 {
+            if await transport.inputs.count >= 1 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try canvas.present(playerTestFrame(width: 2, height: 4, rotation: 1))
+        for _ in 0..<80 {
+            if await transport.inputs.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        _ = await queue.finish()
+        let inputs = await transport.inputs
+        guard inputs.count >= 2 else {
+            #expect(Bool(false), "旋转应发送多触点释放")
+            return
+        }
+        guard case .touches(let release) = inputs[1] else {
+            #expect(Bool(false), "旋转释放应使用多触点编码")
+            return
+        }
+        #expect(release.count == 2 && release.allSatisfy { $0.pressure == 0 })
+    }
+
     @Test("横竖屏共用显示区域，四角映射至有效自然像素")
     func geometry() {
         let area = CGRect(x: 10, y: 20, width: 400, height: 400)
@@ -296,6 +417,37 @@ struct PlayerTests {
         #expect(KeyMappingStore.focusedPackage(dump) == "com.example.game")
         #expect(KeyMappingStore.focusedPackage("mCurrentFocus=Window{abc u0 bad-name/.Main}" ) == nil)
         #expect(KeyMappingStore.focusedPackage("mCurrentFocus=Window{abc u0 com.one/.A}\nmCurrentFocus=Window{def u0 com.two/.B}") == nil)
+        #expect(KeyMappingStore.focusedPackage("mCurrentFocus=Window{abc u0 StatusBar/.StatusBar}\nmCurrentFocus=Window{def u0 com.example.game/.Main}") == "com.example.game")
+        #expect(KeyMappingStore.focusedPackage("mCurrentFocus=Window{abc u0 NotificationShade/.Shade}") == nil)
+    }
+
+    @Test("按包名映射探测跳过 global.json")
+    func perPackageMappingPresence() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var store = KeyMappingStore(); store.root = root
+        #expect(store.hasPerPackageMappings(avd: "demo") == false)
+        try store.save(.defaultMapping(), avd: "demo", package: "global")
+        #expect(store.hasPerPackageMappings(avd: "demo") == false)
+        try store.save(.defaultMapping(), avd: "demo", package: "com.example.game")
+        #expect(store.hasPerPackageMappings(avd: "demo") == true)
+    }
+
+    @Test("后台帧准入按 FPS 节流，聚焦和最小化状态即时生效")
+    func frameAdmission() async throws {
+        let admission = FrameAdmission(enabled: true, maxFPS: 10)
+        admission.update(focused: true, miniaturized: false)
+        #expect(admission.allow())
+        #expect(admission.allow())
+        admission.update(focused: false, miniaturized: false)
+        #expect(admission.allow())
+        #expect(!admission.allow())
+        try await Task.sleep(for: .milliseconds(140))
+        #expect(admission.allow())
+        admission.update(focused: false, miniaturized: true)
+        #expect(!admission.allow())
+        admission.update(focused: true, miniaturized: false)
+        #expect(admission.allow())
     }
 
     @Test("发现文件严格检查实例、目录、端口和重复键")

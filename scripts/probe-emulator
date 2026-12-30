@@ -13,25 +13,27 @@ avd=""
 probe_avd=""
 auth=token
 bundled=0
+api=25
+tag=default
 
 usage() {
   cat <<'EOF'
 Usage:
-  scripts/probe-emulator [--static] [--bundled]
+  scripts/probe-emulator [--static] [--bundled] [--api 25|31|34|35] [--tag default|google_apis]
   scripts/probe-emulator --live --bundled [--swift | --dual]
   scripts/probe-emulator --live --avd AVD_NAME [--swift | --dual | --auth token|none]
 
---bundled uses the trimmed Runtime and a disposable API 25 profile.
+--bundled uses the trimmed Runtime and a disposable ARM64 profile (default API 25).
 Set DROIDDECK_RUNTIME to test an app bundle’s Runtime.
 Static mode only inspects the installed emulator and controller proto.
-Live mode creates a disposable API 25 AVD from the named profile.
+Live mode creates a disposable AVD for the selected API/tag from the named profile.
 The reference client uses uv. --swift tests the app transport. --dual
 opens two disposable players and checks isolation. No auth fallback.
 EOF
 }
 
 while (( $# )); do
-  if [[ "$1" == --avd || "$1" == --auth ]] && (( $# < 2 )); then
+  if [[ "$1" == --avd || "$1" == --auth || "$1" == --api || "$1" == --tag ]] && (( $# < 2 )); then
     print -u2 "missing value for $1"
     exit 2
   fi
@@ -43,6 +45,8 @@ while (( $# )); do
     --dual) client=swift; dual=1 ;;
     --avd) avd="$2"; shift ;;
     --auth) auth="$2"; shift ;;
+    --api) api="$2"; shift ;;
+    --tag) tag="$2"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) print -u2 "unknown option: $1"; usage >&2; exit 2 ;;
   esac
@@ -50,6 +54,8 @@ while (( $# )); do
 done
 
 fail() { print -u2 "probe-emulator: $*"; exit 1; }
+[[ "$api" == 25 || "$api" == 31 || "$api" == 34 || "$api" == 35 ]] || fail "--api must be 25, 31, 34 or 35"
+[[ "$tag" == default || "$tag" == google_apis ]] || fail "--tag must be default or google_apis"
 if [[ "$mode" == static && -z "${ANDROID_SDK_ROOT:-}" && -z "${ANDROID_HOME:-}" &&
       ! -x "$EMULATOR" && -x "$repo/Runtime/emulator/emulator" ]]; then
   bundled=1
@@ -177,9 +183,9 @@ PY
 if (( bundled )); then
   # Keep the original SDK and the user's AVD registry untouched.
   template="$client_dir/template"
-  image="system-images/android-25/default/arm64-v8a"
+  image="system-images/android-$api/$tag/arm64-v8a"
   source_root="${DROIDDECK_IMAGE_SDK:-$HOME/Library/Application Support/DroidDeck/SDK}"
-  [[ -d "$source_root/$image" ]] || fail "missing API 25 image in $source_root"
+  [[ -d "$source_root/$image" ]] || fail "missing API $api $tag image in $source_root"
   SDK_ROOT="$client_dir/sdk"
   mkdir -p "$template" "$SDK_ROOT/platforms" "$SDK_ROOT/${image:h}"
   ln -s "${EMULATOR:h}" "$SDK_ROOT/emulator"
@@ -188,16 +194,23 @@ if (( bundled )); then
   export ANDROID_SDK_ROOT="$SDK_ROOT" ANDROID_HOME="$SDK_ROOT"
   base_ini="$template/probe.ini"
   print "path=$template" > "$base_ini"
+  case "$api" in
+    25) cores=2; ram=2048; heap=256; disk=6G ;;
+    31) cores=4; ram=3072; heap=384; disk=8G ;;
+    34|35) cores=4; ram=4096; heap=512; disk=8G ;;
+  esac
   cat > "$template/config.ini" <<EOF
 image.sysdir.1 = $image/
 abi.type = arm64-v8a
-tag.id = default
+tag.id = $tag
 hw.cpu.arch = arm64
-hw.cpu.ncore = 2
+hw.cpu.ncore = $cores
 hw.lcd.width = 720
 hw.lcd.height = 1280
 hw.lcd.density = 320
-hw.ramSize = 1024
+hw.ramSize = $ram
+vm.heapSize = $heap
+disk.dataPartition.size = $disk
 hw.gpu.enabled = yes
 hw.gpu.mode = host
 hw.keyboard = yes
@@ -213,27 +226,38 @@ probe_avd="DroidDeckProbe-$(uuidgen)"
 probe_dir="$avd_home/$probe_avd.avd"
 mkdir -p "$probe_dir"
 # Exclude absolute disk paths, snapshots, sdcard and host integration settings.
-awk -F= '/^(hw\.(cpu\.(arch|ncore)|lcd\.(width|height|density)|ramSize|gpu\.(enabled|mode)|keyboard|mainKeys)|abi\.type|tag\.id|vm\.heapSize|image\.sysdir\.1)[[:space:]]*=/ {print}' "$base_dir/config.ini" > "$probe_dir/config.ini"
+awk -F= '/^(hw\.(cpu\.(arch|ncore)|lcd\.(width|height|density)|ramSize|gpu\.(enabled|mode)|keyboard|mainKeys)|abi\.type|tag\.id|disk\.dataPartition\.size|vm\.heapSize|image\.sysdir\.1)[[:space:]]*=/ {print}' "$base_dir/config.ini" > "$probe_dir/config.ini"
 print "AvdId = $probe_avd" >> "$probe_dir/config.ini"
 image_rel=$(awk '/^image\.sysdir\.1[[:space:]]*=/{sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; n++}
                  END { exit n != 1 }' "$probe_dir/config.ini") || fail "expected exactly one image.sysdir.1"
-[[ "$image_rel" == "system-images/android-25/default/arm64-v8a/" ]] || fail "requires API 25 ARM64 default image"
+[[ "$image_rel" == "system-images/android-$api/$tag/arm64-v8a/" ]] || fail "requires API $api ARM64 $tag image"
+awk -F '[[:space:]]*=[[:space:]]*' -v expected="$tag" '
+  $1 == "abi.type" && $2 != "arm64-v8a" { exit 1 }
+  $1 == "tag.id" && $2 != expected { exit 1 }
+' "$probe_dir/config.ini" || fail "inconsistent abi.type or tag.id"
+print "Guest: API $api ARM64 $tag"
+export DROIDDECK_PROBE_API="$api"
 image_dir="$SDK_ROOT/$image_rel"
-for component in system.img userdata.img ramdisk.img; do
+for component in system.img ramdisk.img; do
   [[ -f "$image_dir/$component" && -s "$image_dir/$component" && -r "$image_dir/$component" ]] ||
     fail "system image $component missing, empty or unreadable: $image_dir"
 done
+# Recent API 35 ARM64 packages omit the legacy userdata.img template. The
+# emulator can create userdata-qemu.img in the isolated AVD directory from the
+# configured data partition size, so only the boot-critical images are required.
 
 cat > "$avd_home/$probe_avd.ini" <<EOF
 avd.ini.encoding=UTF-8
 path=$probe_dir
 path.rel=avd/$probe_avd.avd
-target=android-25
+target=android-$api
 EOF
 export ANDROID_AVD_HOME="$avd_home"
-if (( dual )); then
-  command -v keytool >/dev/null && command -v jarsigner >/dev/null || fail "--dual requires a JDK"
+if [[ "$client" == swift ]]; then
+  command -v keytool >/dev/null && command -v jarsigner >/dev/null || fail "--swift and --dual require a JDK"
   python3 "$repo/scripts/probe_apk.py" "$client_dir"
+fi
+if (( dual )); then
   second="$probe_avd-B"
   mkdir "$avd_home/$second.avd"
   sed "s/$probe_avd/$second/g" "$probe_dir/config.ini" > "$avd_home/$second.avd/config.ini"

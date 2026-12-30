@@ -26,10 +26,9 @@ struct GRPCCodecTests {
             transport: .init(channel: 1, handle: "file:///tmp/frame.rgba")
         )
         var reader = ProtoReader(image.encoded)
-        #expect(try reader.next().field == 1)
-        #expect(try reader.next().field == 3)
-        #expect(try reader.next().field == 4)
-        #expect(try reader.next().field == 6)
+        for expected in [1, 3, 4, 6] {
+            #expect(try reader.next().field == expected)
+        }
         let touch = EmulatorProto.TouchEvent(touches: [.init(x: 12, y: 34, identifier: 0, pressure: 1)])
         #expect(!touch.encoded.isEmpty)
         let multi = PlayerInput.touches([
@@ -44,6 +43,19 @@ struct GRPCCodecTests {
         #expect(try touchEvent.next().field == 1)
         let key = EmulatorProto.KeyboardEvent(key: "GoHome", eventType: 2)
         #expect(!key.encoded.isEmpty)
+        let control = PlayerInput.keyDown("Control").encoded
+        var controlReader = ProtoReader(control)
+        let controlEnvelope = try controlReader.next()
+        var controlEvent = ProtoReader(controlEnvelope.value)
+        var controlFields: [Int: Data] = [:]
+        while !controlEvent.isAtEnd {
+            let field = try controlEvent.next()
+            controlFields[field.field] = field.value
+        }
+        #expect(try ProtoReader.decodeVarint(controlFields[1] ?? Data()) == 4)
+        #expect(try ProtoReader.decodeVarint(controlFields[3] ?? Data()) == 59)
+        // Event type 0 is the protobuf default and is intentionally omitted.
+        #expect(controlFields[2] == nil)
     }
 
     @Test("MMAP 空 image 从已校验的侧通道读取并拒绝错误容量")
@@ -133,5 +145,22 @@ struct GRPCCodecTests {
         let bytes = try Data([9]) + frame.encoded
         #expect(try HTTP2Frame.decode(bytes.dropFirst()).frame == frame)
         #expect(try GRPCCodec.messages(from: (Data([0]) + envelope).dropFirst()) == [payload])
+    }
+
+    @Test("GPS 坐标按内置协议的字段 2、3、6 编码，拒绝错位和非有限输入")
+    func gpsEncoding() throws {
+        let gps = try #require(EmulatorProto.GpsState(coordinates: "1.25, -2.5, 30"))
+        #expect(EmulatorProto.GpsState(coordinates: "90,180")?.altitude == 0)
+        for bad in ["91,0", "0,181", "1,,3", "1,a,3", "1,2,nan", "1,2,3,4", "1,2,"] {
+            #expect(EmulatorProto.GpsState(coordinates: bad) == nil)
+        }
+        var reader = ProtoReader(gps.encoded)
+        for (number, value) in [(2, 1.25), (3, -2.5), (6, 30.0)] {
+            let item = try reader.next()
+            #expect(item.field == number)
+            #expect(item.wireType == 1)
+            #expect(item.value == withUnsafeBytes(of: value.bitPattern.littleEndian) { Data($0) })
+        }
+        #expect(reader.isAtEnd)
     }
 }

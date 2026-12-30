@@ -16,7 +16,7 @@ scripts/probe-emulator --bundled --live --dual
 
 不指定 `DROIDDECK_RUNTIME` 时，内置模式使用仓库的 Runtime。默认镜像根目录为 `~/Library/Application Support/DroidDeck/SDK`，可用 `DROIDDECK_IMAGE_SDK` 指向其他包含 `system-images` 的 SDK 根目录。探针临时复制 API 25 镜像，创建独立配置和用户数据，结束后清理本轮实例和临时目录。
 
-末轮 70 项常规测试通过。两项单独启用的联调均通过，打包副本的静态帧流 3 秒样本为 64.0 FPS，P95 帧间隔 18.7 ms，序列跳号 0。双开在 5556 和 5558 端口通过单包与分包目标隔离、窗口排版、输入、十轮关窗再开、重新发现及停止验证。样本不足以报告长期资源占用、启动时间分位数或游戏表现。详见[优化验收报告](PRODUCT_REVIEW.md)。
+末轮 84 项常规测试（14 个测试套件）通过。API 25 的 Swift 真机探针通过鉴权、前台包名、截图方向、滑动点击、剪贴板、旋转、MMAP 清理、断线重连和资源回收。双开在 5556 和 5558 端口通过单包与分包目标隔离、窗口排版、输入、十轮关窗再开、重新发现及停止验证。样本不足以报告长期资源占用、启动时间分位数或游戏表现。详见[优化验收报告](PRODUCT_REVIEW.md)。
 
 ## 外部 SDK 复现方式
 
@@ -24,11 +24,23 @@ scripts/probe-emulator --bundled --live --dual
 make probe-static
 scripts/probe-emulator --live --avd example_avd
 scripts/probe-emulator --live --avd example_avd --auth token
+# 高版本模板（需本机已安装对应 ARM64 镜像）
+scripts/probe-emulator --live --avd api31_template --api 31 --tag google_apis
+scripts/probe-emulator --live --avd api34_template --api 34 --tag default
 ```
 
 静态检查只需本机 Android SDK。联调需要 Python 3 和 uv，首次执行由 uv 准备 grpcio 和 grpcio-tools 1.78.0，使用本机 SDK 的 proto 临时生成客户端。Swift 工程无新增包依赖。
 
 选择已停止的 API 25 ARM64 默认镜像作为模板。脚本只复制指定的硬件与镜像配置到临时 `ANDROID_AVD_HOME`。模拟器从 SDK 初始化测试数据，使用默认 ramdisk。脚本检查本次 PID、AVD 目录、名称、控制台和 gRPC 端口，退出时清理本次子进程与工作目录。默认启用 `-grpc-use-token`，仅显式指定 `--auth none` 时才关闭鉴权，不能将该模式的通过作为鉴权验收。
+
+探针现在接受 `--api 25|31|34|35` 与 `--tag default|google_apis`，会校验模板的
+`image.sysdir.1`、ABI 和目标 API 完全匹配。API 35 的 ARM64 官方包没有传统的
+`userdata.img`，脚本会让模拟器在隔离 AVD 中创建用户数据盘。
+
+本机已下载 Google 官方 ARM64 默认镜像并完成 Swift 真机探针。API 31、34、35
+均通过鉴权、截图行方向、帧流、输入、旋转、MMAP 清理、被动断流、重连和 APK/
+split APK 安装。API 31 约 59 FPS，API 34 约 62 FPS，API 35 约 4 FPS。API 35
+的低帧率是本次 host 模拟器样本，不能代表所有硬件和动态场景的性能。
 
 ## 本机结果
 

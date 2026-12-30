@@ -60,4 +60,37 @@ struct APKInstallTests {
                                                         targets: [target], adbPath: "/missing")
         #expect(results.first?.message.contains("开机") == true)
     }
+
+    @Test("XAPK/APKS 清单拒绝路径穿越并按名称排序 APK")
+    func archivePlan() throws {
+        let archive = URL(fileURLWithPath: "/tmp/sample.apks")
+        let plan = try ToolboxService.archiveInstallPlan(
+            archiveURL: archive,
+            entries: ["splits/config.arm64_v8a.apk", "base.apk", "Android/obb/game/main.obb"]
+        )
+        #expect(plan.apkEntries == ["base.apk", "splits/config.arm64_v8a.apk"])
+        #expect(plan.obbEntries == ["Android/obb/game/main.obb"])
+        #expect(throws: ToolboxArchiveError.self) {
+            try ToolboxService.archiveInstallPlan(archiveURL: archive, entries: ["../escape.apk"])
+        }
+        #expect(throws: ToolboxArchiveError.self) {
+            try ToolboxService.archiveInstallPlan(archiveURL: URL(fileURLWithPath: "/tmp/sample.zip"), entries: ["base.apk"])
+        }
+    }
+
+    @Test("归档必须是普通文件，文件推送目录只允许位于 /sdcard")
+    func archiveAndRemotePathValidation() async throws {
+        #expect(ToolboxService.sanitizeRemoteDirectory("/sdcard") == "/sdcard")
+        #expect(ToolboxService.sanitizeRemoteDirectory("/sdcard/Download/") == "/sdcard/Download")
+        #expect(ToolboxService.sanitizeRemoteDirectory("/sdcard/../data") == nil)
+        #expect(ToolboxService.sanitizeRemoteDirectory("/data/local/tmp") == nil)
+        #expect(ToolboxService.sanitizeRemoteDirectory("/sdcard/Download/\n") == nil)
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".apks", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let results = await ToolboxService().installArchive(
+            archiveURL: directory, targets: [target], adbPath: "/missing")
+        #expect(results.first?.message == ToolboxArchiveError.invalidFile.localizedDescription)
+    }
 }
