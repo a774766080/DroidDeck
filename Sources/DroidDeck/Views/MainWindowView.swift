@@ -862,38 +862,45 @@ private struct InstanceCardRow: View {
             }
             .frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
 
-            // Live Status & Port Column (compact, no fixed bloat)
+            // Live Status & Port Column (compact, single-line guaranteed)
             VStack(alignment: .trailing, spacing: 4) {
-                HStack(spacing: 6) {
-                    HStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
                         Circle()
                             .fill(statusColor)
-                            .frame(width: 6.5, height: 6.5)
+                            .frame(width: 7, height: 7)
                         Text(vm.status(instance))
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(statusColor)
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     Text(instance.readOnly ? "—" : ":\(String(instance.effectivePort))")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
+                .fixedSize(horizontal: true, vertical: false)
 
                 if let resourceText = liveResourceText {
                     Text(resourceText)
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 } else if !instance.profile.autoLaunchPackage.isEmpty {
                     Text("自启 \(instance.profile.autoLaunchPackage)")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary.opacity(0.85))
                         .lineLimit(1)
-                        .frame(maxWidth: 148, alignment: .trailing)
+                        .frame(maxWidth: 160, alignment: .trailing)
                 }
             }
+            .layoutPriority(1)
             .fixedSize(horizontal: true, vertical: false)
 
             // Quick Actions (intrinsic size, buttons never wrap)
@@ -989,9 +996,13 @@ private struct InstanceGridTile: View {
                         Text(vm.status(instance))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(statusColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text(instance.readOnly ? "—" : ":\(String(instance.effectivePort))")
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 Spacer(minLength: 4)

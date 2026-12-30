@@ -100,6 +100,8 @@ private struct MenuBarInstanceRow: View {
                     Text(inst.readOnly ? vm.status(inst) : ":\(String(inst.effectivePort))")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     if !inst.readOnly {
                         Text("· \(vm.status(inst))")
                             .font(.system(size: 10.5))
